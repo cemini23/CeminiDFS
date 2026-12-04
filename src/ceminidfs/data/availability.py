@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import itertools
 import math
 import re
 import shutil
@@ -1542,6 +1543,11 @@ def _top_skill_text(
 
 TOP_STUD_ZERO_SHARE = 0.05
 TOP_STUD_FLOOR_SHARE = 0.08
+CO_OCCURRENCE_SHARE = 0.10
+CO_OCCURRENCE_LIMIT = 25
+LOW_FLOOR_FPPG = 8.0
+LOW_FLOOR_EXPOSURE = 0.05
+_SKILL_POSITIONS = frozenset({"QB", "RB", "WR", "TE"})
 
 
 def top_stud_warnings(
@@ -1595,6 +1601,111 @@ def _top_stud_section(warnings: Sequence[str]) -> list[str]:
         lines.extend(f"- {warning}" for warning in warnings)
     else:
         lines.append("- OK: no top-3 salary RB or WR below the exposure floor.")
+    return lines
+
+
+def _projection_value(value: object) -> float | None:
+    """Return a projection. Blank or unreadable input is unknown, not zero."""
+
+    text = str(value if value is not None else "").strip().replace("%", "")
+    text = text.replace("$", "").replace(",", "")
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def co_occurrence_warnings(
+    resolved: Sequence[Sequence[SlatePlayer | None]],
+    count: int,
+    *,
+    share: float = CO_OCCURRENCE_SHARE,
+    limit: int = CO_OCCURRENCE_LIMIT,
+) -> list[str]:
+    """Flag skill players from different teams who share more than ``share`` of the book.
+
+    A same-team pair is a stack. It is not listed here.
+    """
+
+    if count <= 0:
+        return []
+    pair_hits: dict[tuple[str, str], int] = defaultdict(int)
+    labels: dict[str, str] = {}
+    for lineup in resolved:
+        skills: list[SlatePlayer] = []
+        seen: set[str] = set()
+        for player in lineup:
+            if player is None:
+                continue
+            if _pos_token(player.pos) not in _SKILL_POSITIONS:
+                continue
+            key = _player_key(player)
+            if key in seen:
+                continue
+            seen.add(key)
+            skills.append(player)
+            labels[key] = player.name
+        ordered = sorted(skills, key=lambda player: _player_key(player))
+        for left, right in itertools.combinations(ordered, 2):
+            if left.team and right.team and left.team == right.team:
+                continue
+            pair = (_player_key(left), _player_key(right))
+            pair_hits[pair] += 1
+    ranked = [
+        (hits, labels[left], labels[right])
+        for (left, right), hits in pair_hits.items()
+        if hits / count > share
+    ]
+    ranked.sort(key=lambda row: (-row[0], row[1].casefold(), row[2].casefold()))
+    lines: list[str] = []
+    for hits, left_name, right_name in ranked[:limit]:
+        pct = hits / count
+        lines.append(
+            f"CO_OCCURRENCE: {left_name} + {right_name} in {hits}/{count} ({pct:.1%})"
+        )
+    return lines
+
+
+def low_floor_exposure_warnings(
+    players: Sequence[SlatePlayer],
+    resolved: Sequence[Sequence[SlatePlayer | None]],
+    count: int,
+    *,
+    floor: float = LOW_FLOOR_FPPG,
+    exposure: float = LOW_FLOOR_EXPOSURE,
+) -> list[str]:
+    """Warn when a player above ``exposure`` projects under ``floor``.
+
+    A blank projection is unknown. A real 0.0 is under the floor.
+    """
+
+    if count <= 0:
+        return []
+    counts = _resolved_counts(resolved)
+    warnings: list[str] = []
+    ranked = sorted(players, key=lambda player: player.name.casefold())
+    for player in ranked:
+        hits = counts.get(_player_key(player), 0)
+        if hits / count <= exposure:
+            continue
+        projection = _projection_value(player.proj_fd_pts)
+        if projection is None or projection >= floor:
+            continue
+        warnings.append(
+            f"LOW_FLOOR_EXPOSURE: {player.name} projects {projection:.2f} "
+            f"under {floor:g} and is in {hits}/{count} lineups"
+        )
+    return warnings
+
+
+def _warning_section(title: str, warnings: Sequence[str], empty: str) -> list[str]:
+    lines = ["", f"## {title}"]
+    if warnings:
+        lines.extend(f"- {warning}" for warning in warnings)
+    else:
+        lines.append(f"- {empty}")
     return lines
 
 
@@ -1716,6 +1827,20 @@ def _exposure_text(
     lines.extend(_position_section("Defenses", "DST", pool_players, resolved, count))
     lines.extend(_stacks_section(pool_players, resolved, count))
     lines.extend(_salary_left_section(resolved, count))
+    lines.extend(
+        _warning_section(
+            "Co-occurrence",
+            co_occurrence_warnings(resolved, count),
+            "none",
+        )
+    )
+    lines.extend(
+        _warning_section(
+            "Low-floor exposure",
+            low_floor_exposure_warnings(pool_players, resolved, count),
+            "none",
+        )
+    )
     return "\n".join(lines)
 
 

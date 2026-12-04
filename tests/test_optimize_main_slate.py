@@ -176,10 +176,11 @@ def test_short_candidate_pool_keeps_lineups_built_before_the_stop():
         _optimize_or_raise(Optimizer(), n=10, allow_short=False)
 
 
-def test_generate_lineups_default_max_exposure_is_035():
+def test_generate_lineups_default_max_exposure_is_030():
     import inspect
-    from ceminidfs.export.optimize import generate_lineups
+    from ceminidfs.export.optimize import DEFAULT_MAX_EXPOSURE, generate_lineups
 
     sig = inspect.signature(generate_lineups)
     default = sig.parameters["max_exposure"].default
-    assert default == 0.35
+    assert default == DEFAULT_MAX_EXPOSURE
+    assert default == 0.30

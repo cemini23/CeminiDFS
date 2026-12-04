@@ -150,6 +150,38 @@ def test_optimize_and_run_accept_gpp_constraint_flags():
     assert "no_offense_vs_dst" not in run_overrides
 
 
+def test_same_team_rb_is_banned_unless_the_allow_flag_is_set():
+    from ceminidfs.cli import _optimizer_build_overrides
+    from ceminidfs.config import runtime_config
+
+    parser = build_parser()
+    banned = parser.parse_args(["optimize", "--csv", "players.csv", "--out", "lineups.csv"])
+    allowed = parser.parse_args(
+        [
+            "optimize",
+            "--csv",
+            "players.csv",
+            "--out",
+            "lineups.csv",
+            "--allow-same-team-rb",
+            "--one-rb-per-team",
+        ]
+    )
+    run = parser.parse_args(
+        ["run", "--season", "2026", "--week", "12", "--salary", "slate.csv"]
+    )
+
+    banned_overrides = _optimizer_build_overrides(banned)
+    assert banned_overrides["one_rb_per_team"] is True
+    assert "max_exposure" not in banned_overrides
+    assert _optimizer_build_overrides(allowed)["one_rb_per_team"] is False
+    assert _optimizer_build_overrides(run)["one_rb_per_team"] is True
+
+    gpp = runtime_config(profile="gpp", **banned_overrides)
+    assert gpp["max_exposure"] == pytest.approx(0.20)
+    assert gpp["one_rb_per_team"] is True
+
+
 def test_optimize_and_run_accept_min_salary_and_force_and_research_csv(tmp_path: Path):
     from ceminidfs.cli import _optimizer_build_overrides
 

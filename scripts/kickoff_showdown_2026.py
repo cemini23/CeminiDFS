@@ -206,7 +206,6 @@ def kicker_points(itt: float) -> float:
 def project_player(row: dict, volume: dict[str, object], usage: dict[str, float] | None) -> dict:
     prior = ROLE_PRIORS[row["role"]]
     itt = float(volume["implied_total"])
-    dropbacks = float(volume["dropbacks"])
     pass_att = float(volume["pass_attempts"])
     rush_att = float(volume["rush_attempts"])
     n = float(usage["games"]) if usage else 0.0

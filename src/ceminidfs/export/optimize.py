@@ -250,6 +250,10 @@ class ExposureCapError(ValueError):
     """A merged lineup would put a player over the exposure cap."""
 
 
+# Omitted cap. A profile value and an explicit CLI value still win.
+DEFAULT_MAX_EXPOSURE = 0.30
+
+
 def _exposure_cap(limit: float, final_count: int) -> int:
     cap = math.floor(float(limit) * final_count + 1e-9)
     if limit > 0:
@@ -1419,7 +1423,8 @@ def _configure_solver(
     if salary_floor:
         optimizer.set_min_salary_cap(salary_floor)
 
-    if _is_tiny_slate(optimizer) and max_exposure == 0.35:
+    # Clear only the omitted default. An explicit 0.30 stays on a two-team slate.
+    if _is_tiny_slate(optimizer) and max_exposure is DEFAULT_MAX_EXPOSURE:
         max_exposure = None
 
     pair_guard = site_key in {"fanduel", "draftkings"}
@@ -1528,7 +1533,7 @@ def generate_lineups(
     count: int = 150,
     *,
     min_salary: int | None = None,
-    max_exposure: float | None = 0.35,
+    max_exposure: float | None = DEFAULT_MAX_EXPOSURE,
     stacks: list[str] | None = None,
     locks: list[str] | None = None,
     excludes: list[str] | None = None,
@@ -1661,7 +1666,7 @@ def optimize_lineups(
     count: int = 150,
     *,
     min_salary: int | None = None,
-    max_exposure: float | None = 0.35,
+    max_exposure: float | None = DEFAULT_MAX_EXPOSURE,
     stacks: list[str] | None = None,
     locks: list[str] | None = None,
     excludes: list[str] | None = None,
@@ -1974,7 +1979,12 @@ def main() -> int:
     )
     parser.add_argument("--count", type=int, default=150, help="Number of lineups")
     parser.add_argument("--min-salary", type=int, default=None, help="Min salary cap used (0=disable)")
-    parser.add_argument("--max-exposure", type=float, default=0.35, help="Max player exposure 0-1")
+    parser.add_argument(
+        "--max-exposure",
+        type=float,
+        default=DEFAULT_MAX_EXPOSURE,
+        help="Max player exposure 0-1",
+    )
     parser.add_argument(
         "--max-team-exposure",
         type=float,
@@ -1994,6 +2004,12 @@ def main() -> int:
         action="store_true",
         default=False,
         help="At most one RB from any single team",
+    )
+    parser.add_argument(
+        "--allow-same-team-rb",
+        action="store_true",
+        default=False,
+        help="Allow two running backs from the same team in one lineup",
     )
     parser.add_argument(
         "--projection-floor",
@@ -2024,7 +2040,7 @@ def main() -> int:
             excludes=args.exclude,
             max_repeating_players=args.max_repeating_players,
             no_offense_vs_dst=args.no_offense_vs_dst,
-            one_rb_per_team=args.one_rb_per_team,
+            one_rb_per_team=not args.allow_same_team_rb,
             projection_floor=args.projection_floor,
             uniques=args.uniques,
             max_team_exposure=args.max_team_exposure,

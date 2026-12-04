@@ -17,6 +17,7 @@ from ._sim_kernel import (
 )
 from .lineup_report import format_lineup_report, write_lineup_report
 from .optimize import (
+    DEFAULT_MAX_EXPOSURE,
     TEAM_DART_LOG,
     enforce_named_min_counts,
     merged_exposure_overrides,
@@ -411,7 +412,7 @@ def optimize_with_sim_rerank(
         require_count=False,
         **kwargs,
     )
-    exposure = kwargs["max_exposure"] if "max_exposure" in kwargs else 0.35
+    exposure = kwargs["max_exposure"] if "max_exposure" in kwargs else DEFAULT_MAX_EXPOSURE
     role_flags = kwargs.get("role_flags")
     if role_flags is None:
         role_flags = role_flags_from_csv(csv_path)

@@ -2113,6 +2113,12 @@ def _add_optimizer_build_arguments(parser: argparse.ArgumentParser) -> None:
         help="At most one RB from any single team",
     )
     parser.add_argument(
+        "--allow-same-team-rb",
+        action="store_true",
+        default=False,
+        help="Allow two running backs from the same team in one lineup",
+    )
+    parser.add_argument(
         "--projection-floor",
         type=float,
         default=None,
@@ -2350,8 +2356,12 @@ def _optimizer_build_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides["uniques"] = args.uniques
     if getattr(args, "no_offense_vs_dst", None) is not None:
         overrides["no_offense_vs_dst"] = bool(args.no_offense_vs_dst)
-    if getattr(args, "one_rb_per_team", None) is not None:
-        overrides["one_rb_per_team"] = bool(args.one_rb_per_team)
+    # Same-team RB+RB is off unless the operator passes --allow-same-team-rb.
+    # That flag wins over --one-rb-per-team.
+    if getattr(args, "allow_same_team_rb", False):
+        overrides["one_rb_per_team"] = False
+    else:
+        overrides["one_rb_per_team"] = True
     if getattr(args, "projection_floor", None) is not None:
         overrides["projection_floor"] = args.projection_floor
     if getattr(args, "min_salary", None) is not None:

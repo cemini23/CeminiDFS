@@ -37,6 +37,7 @@ DEFAULT_PRODUCED_THRESHOLD = 18.0
 # Report paths. The week file is per week; the season file holds the rollup.
 WEEK_REPORT_DIR = PROJECT_ROOT / "reports" / "audit"
 WEEK_REPORT_TEMPLATE = "fade-coverage-w{week}.md"
+WEEK_CSV_TEMPLATE = "fade-coverage-w{week}.csv"
 SEASON_REPORT_NAME = "fade-coverage-season.md"
 
 # The default salary CSVs for the 2026 Sunday slates. The operator may override.
@@ -444,6 +445,127 @@ def write_week_report(
     return path
 
 
+def write_week_csv(
+    week: int,
+    coverage: pd.DataFrame,
+    *,
+    out_dir: str | Path | None = None,
+) -> Path:
+    """Write ``fade-coverage-w{week}.csv`` and return the path."""
+
+    target_dir = Path(out_dir) if out_dir is not None else WEEK_REPORT_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    path = target_dir / WEEK_CSV_TEMPLATE.format(week=week)
+    coverage.to_csv(path, index=False)
+    return path
+
+
+def _coverage_without_actuals(
+    week: int,
+    salary_path: str | Path,
+    lineups_path: str | Path,
+    *,
+    season: int,
+) -> pd.DataFrame:
+    """Return slate exposure with blank scorers when the PBP cache is missing."""
+
+    teams = slate_teams(salary_path, season, week)
+    exposure = book_exposure_by_team(salary_path, lineups_path, season, week)
+    records: list[dict[str, object]] = []
+    for team in teams:
+        rostered = int(exposure.get(team, 0))
+        records.append(
+            {
+                "team": team,
+                "book_exposure": rostered,
+                "top_scorer_name": "",
+                "top_scorer_points": 0.0,
+                "zero_exposure": rostered == 0,
+                "faded_and_produced": False,
+            }
+        )
+    return pd.DataFrame(records, columns=TEAM_COVERAGE_COLUMNS)
+
+
+def fade_output_dirs(lineups_path: str | Path) -> list[Path]:
+    """Return the lineup folder, plus ``reports/audit`` for a ``runs/`` book.
+
+    A solve outside ``runs/`` does not rewrite the checked-in audit files.
+    """
+
+    path = Path(lineups_path)
+    dirs = [path.parent]
+    runs = (PROJECT_ROOT / "runs").resolve()
+    try:
+        path.resolve().relative_to(runs)
+    except ValueError:
+        return dirs
+    if WEEK_REPORT_DIR.resolve() not in {item.resolve() for item in dirs}:
+        dirs.append(WEEK_REPORT_DIR)
+    return dirs
+
+
+def _has_scorer(coverage: pd.DataFrame) -> bool:
+    if coverage.empty or "top_scorer_name" not in coverage.columns:
+        return False
+    names = coverage["top_scorer_name"].astype(str).str.strip()
+    return bool(names.ne("").any())
+
+
+def publish_week_fade(
+    season: int,
+    week: int,
+    salary_path: str | Path,
+    lineups_path: str | Path,
+    out_dirs: Sequence[str | Path],
+    *,
+    threshold: float = DEFAULT_PRODUCED_THRESHOLD,
+    pbp: pd.DataFrame | None = None,
+) -> list[Path]:
+    """Write the week markdown and CSV once the salary file and the book exist.
+
+    A missing play-by-play cache still writes the exposure rows. Scorer cells
+    stay blank. An existing post-game audit file is left in place.
+    """
+
+    try:
+        coverage = team_coverage(
+            week,
+            salary_path,
+            lineups_path,
+            season=season,
+            threshold=threshold,
+            pbp=pbp,
+        )
+    except FileNotFoundError:
+        coverage = _coverage_without_actuals(
+            week,
+            salary_path,
+            lineups_path,
+            season=season,
+        )
+    has_actuals = _has_scorer(coverage)
+    written: list[Path] = []
+    for directory in out_dirs:
+        target = Path(directory)
+        audit_md = target / WEEK_REPORT_TEMPLATE.format(week=week)
+        if target.resolve() == WEEK_REPORT_DIR.resolve() and not has_actuals and audit_md.is_file():
+            continue
+        written.append(
+            write_week_report(
+                season,
+                week,
+                coverage,
+                salary_path=salary_path,
+                lineups_path=lineups_path,
+                threshold=threshold,
+                out_dir=target,
+            )
+        )
+        written.append(write_week_csv(week, coverage, out_dir=target))
+    return written
+
+
 def write_season_report(
     season: int,
     weeks: Sequence[int],
@@ -575,7 +697,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     threshold=args.threshold,
                     out_dir=args.out_dir,
                 )
+                csv_path = write_week_csv(week, coverage, out_dir=args.out_dir)
                 print(f"wrote {path}")
+                print(f"wrote {csv_path}")
             rollup = season_rollup(
                 args.season,
                 weeks,
@@ -620,8 +744,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             threshold=args.threshold,
             out_dir=args.out_dir,
         )
+        csv_path = write_week_csv(args.week, coverage, out_dir=args.out_dir)
         print(coverage.to_string(index=False))
         print(f"wrote {path}")
+        print(f"wrote {csv_path}")
         return 0
     except (FileNotFoundError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -19,6 +19,7 @@ from ceminidfs.export.pool_guards import (
 from ceminidfs.pipeline.fade_coverage import (
     DEFAULT_PRODUCED_THRESHOLD,
     normalize_team_abbr,
+    publish_week_fade,
     season_rollup,
     team_coverage,
 )
@@ -363,3 +364,67 @@ def test_fanduel_slate_reconciles_with_espn_box_teams(
         assert int(by_team.loc[team, "book_exposure"]) == 1
         assert bool(by_team.loc[team, "zero_exposure"]) is False
         assert by_team.loc[team, "top_scorer_name"] == name
+
+
+def test_zero_exposure_jac_and_was_fill_the_scorer_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    salary = _write_salary(
+        tmp_path / "salary.csv",
+        [
+            ("Chris Rodriguez Jr.", "JAC", "JAC@WAS", 5000),
+            ("Jacory Croskey-Merritt", "WAS", "JAC@WAS", 5000),
+        ],
+    )
+    lineups = _write_lineups(tmp_path / "lineups.csv", [])
+
+    def fake_points(frame: pd.DataFrame, season: int, week: int) -> pd.DataFrame:
+        return frame
+
+    monkeypatch.setattr(
+        "ceminidfs.pipeline.fade_coverage.actual_week_fantasy_points", fake_points
+    )
+    pbp = _pbp_frame(
+        [
+            ("Chris Rodriguez Jr.", "JAX", 21.80),
+            ("Jacory Croskey-Merritt", "WSH", 14.70),
+        ]
+    )
+    coverage = team_coverage(12, salary, lineups, season=2026, pbp=pbp)
+    by_team = coverage.set_index("team")
+
+    assert set(by_team.index) == {"JAX", "WSH"}
+    assert by_team.loc["JAX", "top_scorer_name"] == "Chris Rodriguez Jr."
+    assert float(by_team.loc["JAX", "top_scorer_points"]) == 21.80
+    assert bool(by_team.loc["JAX", "faded_and_produced"]) is True
+    assert by_team.loc["WSH", "top_scorer_name"] == "Jacory Croskey-Merritt"
+    assert float(by_team.loc["WSH", "top_scorer_points"]) == 14.70
+    assert bool(by_team.loc["WSH", "faded_and_produced"]) is False
+    assert "NO_EVIDENCE" not in coverage.astype(str).to_numpy().ravel().tolist()
+
+
+def test_publish_week_fade_writes_markdown_and_csv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    salary = _write_salary(
+        tmp_path / "salary.csv",
+        [("Chris Rodriguez Jr.", "JAC", "JAC@WAS", 5000)],
+    )
+    lineups = _write_lineups(tmp_path / "lineups.csv", [])
+
+    def boom(season: int) -> pd.DataFrame:
+        raise FileNotFoundError("Missing season PBP cache")
+
+    monkeypatch.setattr("ceminidfs.pipeline.fade_coverage.load_season_pbp", boom)
+    out = tmp_path / "out"
+    written = publish_week_fade(2026, 12, salary, lineups, [out])
+
+    markdown = out / "fade-coverage-w12.md"
+    table = out / "fade-coverage-w12.csv"
+    assert markdown in written and table in written
+    assert markdown.is_file() and table.is_file()
+    frame = pd.read_csv(table)
+    assert frame.loc[0, "team"] == "JAX"
+    assert str(frame.loc[0, "top_scorer_name"]) in {"", "nan"}
+    text = markdown.read_text(encoding="utf-8") + table.read_text(encoding="utf-8")
+    assert "NO_EVIDENCE" not in text

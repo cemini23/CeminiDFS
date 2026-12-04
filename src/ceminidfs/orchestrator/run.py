@@ -446,7 +446,32 @@ def _run_optimize(input_path: Path, output_path: Path, count: int, config: Mappi
         _assert_recap_bundle(archive_dir, gate.slate_date)
     print(summary)
     assert_lineups_clean(output_path, gate)
+    _publish_slate_fade(config, salary_path, output_path)
     return output_path
+
+
+def _publish_slate_fade(
+    config: Mapping[str, Any],
+    salary_path: Path,
+    lineups_path: Path,
+) -> None:
+    """Write fade-coverage markdown and CSV after the salary file and the book exist."""
+
+    if config.get("season") is None or config.get("week") is None:
+        return
+    if not salary_path.is_file() or not lineups_path.is_file():
+        return
+    from ceminidfs.pipeline.fade_coverage import fade_output_dirs, publish_week_fade
+
+    written = publish_week_fade(
+        int(config["season"]),
+        int(config["week"]),
+        salary_path,
+        lineups_path,
+        fade_output_dirs(lineups_path),
+    )
+    for path in written:
+        print(f"wrote {path}", file=sys.stderr)
 
 
 def _recap_bundle_dir(config: Mapping[str, Any], gate: Any) -> Path | None:

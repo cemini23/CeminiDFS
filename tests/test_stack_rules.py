@@ -177,6 +177,32 @@ def test_rbs_by_team_and_projection_floor_skip_locked():
     assert dropped == [walker]
 
 
+def test_one_rb_per_team_adds_a_group_with_max_one(monkeypatch: pytest.MonkeyPatch):
+    from ceminidfs.export.stack_rules import apply_pool_constraints
+
+    class _Group:
+        def __init__(self, players: list[object], max_from_group: int | None = None) -> None:
+            self.players = list(players)
+            self.max_from_group = max_from_group
+
+    monkeypatch.setattr("ceminidfs.export.stack_rules.PlayersGroup", _Group)
+    allen = _player("Braelon Allen", "NYJ", ["RB"], "MIA")
+    hall = _player("Breece Hall", "NYJ", ["RB"], "MIA")
+    groups: list[_Group] = []
+    pool = SimpleNamespace(
+        locked_players=[],
+        all_players=[allen, hall],
+        filtered_players=[allen, hall],
+    )
+    optimizer = SimpleNamespace(player_pool=pool, add_players_group=groups.append)
+
+    apply_pool_constraints(optimizer, one_rb_per_team=True)
+
+    assert len(groups) == 1
+    assert groups[0].max_from_group == 1
+    assert {player.full_name for player in groups[0].players} == {"Braelon Allen", "Breece Hall"}
+
+
 def test_report_lists_build_flags_when_set():
     chase = _player("Ja'Marr Chase", "CIN", ["WR"], "TB")
     text = format_lineup_report(
