@@ -123,6 +123,21 @@ def normalize_player_name(value: object) -> str:
     return re.sub(r"[^a-z0-9]", "", text)
 
 
+def _lineup_cell_name(value: str) -> str:
+    """Return the player name from a bare name or an ``id:Name`` upload cell."""
+
+    text = str(value or "").strip()
+    if ":" in text:
+        left, right = text.split(":", 1)
+        if any(char.isdigit() for char in left):
+            return right.strip()
+    if text.endswith(")") and "(" in text:
+        name, _, _rest = text.rpartition("(")
+        if name.strip():
+            return name.strip()
+    return text
+
+
 def lineup_player_names(lineups_path: str | Path) -> set[str]:
     """Return the set of name keys that appear in a lineup CSV."""
 
@@ -133,7 +148,7 @@ def lineup_player_names(lineups_path: str | Path) -> set[str]:
     names: set[str] = set()
     for value in lineups.to_numpy().ravel():
         if isinstance(value, str):
-            key = normalize_player_name(value)
+            key = normalize_player_name(_lineup_cell_name(value))
             if key:
                 names.add(key)
     return names

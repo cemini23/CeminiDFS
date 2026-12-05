@@ -68,6 +68,38 @@ def _pbp_frame(rows: list[tuple[str, str, float]]) -> pd.DataFrame:
     )
 
 
+def test_upload_id_name_cells_count_as_rostered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    salary = _write_salary(
+        tmp_path / "salary.csv",
+        [("Alpha One", "AAA", "AAA@BBB", 5000), ("Bravo One", "BBB", "AAA@BBB", 5000)],
+    )
+    lineups = tmp_path / "lineups.csv"
+    lineups.write_text(
+        f"{LINEUP_HEADER}\n99-1:Alpha One,,,,,,,,\n",
+        encoding="utf-8",
+    )
+
+    def fake_points(pbp: pd.DataFrame, season: int, week: int) -> pd.DataFrame:
+        return pbp
+
+    monkeypatch.setattr(
+        "ceminidfs.pipeline.fade_coverage.actual_week_fantasy_points", fake_points
+    )
+    coverage = team_coverage(
+        3,
+        salary,
+        lineups,
+        season=2026,
+        threshold=18.0,
+        pbp=_pbp_frame([("Alpha One", "AAA", 8.0), ("Bravo One", "BBB", 20.0)]),
+    )
+    by_team = {row.team: int(row.book_exposure) for row in coverage.itertuples(index=False)}
+    assert by_team["AAA"] == 1
+    assert by_team["BBB"] == 0
+
+
 def test_zero_exposure_scorer_is_flagged_and_non_slate_team_is_not(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
