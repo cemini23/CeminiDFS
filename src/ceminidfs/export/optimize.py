@@ -253,6 +253,19 @@ class ExposureCapError(ValueError):
 # Omitted cap. A profile value and an explicit CLI value still win.
 DEFAULT_MAX_EXPOSURE = 0.30
 
+# Thin-role and non-starter wide receivers. A 150-lineup book allows 22.
+# Questionable is not a marker and does not remove the player.
+DEFAULT_THIN_WR_EXPOSURE = 0.15
+THIN_ROLE_REASON = "thin_role_wr"
+_THIN_ROLE_MARKERS = (
+    "non starter",
+    "nonstarter",
+    "thin role",
+    "low floor",
+    "value play",
+)
+_FALSE_STARTER = frozenset({"0", "false", "n", "no", "non-starter", "nonstarter", "backup"})
+
 
 def _exposure_cap(limit: float, final_count: int) -> int:
     cap = math.floor(float(limit) * final_count + 1e-9)
@@ -1328,6 +1341,78 @@ def _player_display_name(player: Any) -> str:
     return ""
 
 
+def _field(player: Any, key: str) -> Any:
+    if isinstance(player, Mapping) and key in player:
+        return player.get(key)
+    return getattr(player, key, None)
+
+
+def _folded_role_text(player: Any, role_flags: Mapping[str, str] | None) -> str:
+    """Return role text for one player. Injury status is not included."""
+
+    name = _player_display_name(player)
+    parts: list[str] = []
+    mapped = (role_flags or {}).get(name_key(name), "")
+    if mapped:
+        parts.append(str(mapped))
+    for attr in ("role_flags", "role", "wr_role", "depth_role"):
+        value = _field(player, attr)
+        if value not in (None, ""):
+            parts.append(str(value))
+    if _field(player, "is_starter") is False:
+        parts.append("non-starter")
+    starter_text = _field(player, "starter")
+    if str(starter_text or "").strip().casefold() in _FALSE_STARTER:
+        parts.append("non-starter")
+    text = " ".join(parts).casefold().replace("_", " ").replace("-", " ")
+    return " ".join(text.split())
+
+
+def is_thin_role_wr(player: Any, role_flags: Mapping[str, str] | None = None) -> bool:
+    """True when a WR is marked non-starter, thin-role, or a low-floor value.
+
+    A Questionable tag is not a marker. The player stays in the pool.
+    """
+
+    positions = {str(item).upper() for item in (getattr(player, "positions", None) or ())}
+    single = str(getattr(player, "position", "") or getattr(player, "pos", "") or "").upper()
+    if single:
+        positions.add(single)
+    if isinstance(player, Mapping):
+        raw = player.get("positions") or player.get("position") or player.get("pos") or ""
+        if isinstance(raw, str):
+            positions.add(raw.upper())
+        else:
+            positions.update(str(item).upper() for item in raw)
+    if "WR" not in positions:
+        return False
+    text = _folded_role_text(player, role_flags)
+    return any(marker in text for marker in _THIN_ROLE_MARKERS)
+
+
+def thin_wr_exposure_caps(
+    players: Iterable[Any],
+    role_flags: Mapping[str, str] | None,
+    cap: float | None,
+) -> dict[str, float]:
+    """Return ``{folded name: cap}`` for thin-role wide receivers.
+
+    A cap of 1 or more turns the guard off. Questionable players are not listed
+    unless a thin-role marker is also present.
+    """
+
+    if cap is None or float(cap) >= 1:
+        return {}
+    limits: dict[str, float] = {}
+    for player in players:
+        if not is_thin_role_wr(player, role_flags):
+            continue
+        key = name_key(_player_display_name(player))
+        if key:
+            limits[key] = float(cap)
+    return limits
+
+
 def merged_exposure_overrides(
     players: Iterable[Any],
     gates: Mapping[str, Any] | None,
@@ -1336,11 +1421,13 @@ def merged_exposure_overrides(
     exposure_config: Mapping[str, Any] | None = None,
     spreads: Mapping[str, Any] | None = None,
     role_flags: Mapping[str, str] | None = None,
+    thin_wr_cap: float | None = DEFAULT_THIN_WR_EXPOSURE,
 ) -> tuple[dict[str, float], dict[str, str]]:
     """Return ``({folded name: cap}, {folded name: reason})``.
 
     A salary tier or a guard sets the cap for a skill player. The exposure
     hatch then applies only to a player the tiers do not name, such as a DST.
+    A thin-role WR takes the lower of his current cap and ``thin_wr_cap``.
     An explicit per-player override always wins.
     """
 
@@ -1364,7 +1451,14 @@ def merged_exposure_overrides(
     else:
         for name, cap in hatch.items():
             merged[name_key(name)] = float(cap)
-    merged.update(override_caps(exposure_config))
+    for key, cap in thin_wr_exposure_caps(pool, role_flags, thin_wr_cap).items():
+        current = merged.get(key)
+        if current is None or float(cap) < float(current):
+            merged[key] = float(cap)
+            reasons[key] = THIN_ROLE_REASON
+    for key, cap in override_caps(exposure_config).items():
+        merged[key] = float(cap)
+        reasons[key] = "override"
     return merged, reasons
 
 
@@ -1411,6 +1505,7 @@ def _configure_solver(
     exposure_config: Mapping[str, Any] | None = None,
     team_spreads: Mapping[str, Any] | None = None,
     role_flags: Mapping[str, str] | None = None,
+    thin_wr_cap: float | None = DEFAULT_THIN_WR_EXPOSURE,
 ) -> tuple[int, float | None, dict[str, float], dict[str, str], bool]:
     _apply_repeating_limits(
         optimizer,
@@ -1443,6 +1538,7 @@ def _configure_solver(
         exposure_config=exposure_config,
         spreads=team_spreads,
         role_flags=role_flags,
+        thin_wr_cap=thin_wr_cap,
     )
     request_count = count
     _apply_solver_exposure_hatch(
@@ -1556,6 +1652,7 @@ def generate_lineups(
     exposure_config: Mapping[str, Any] | None = None,
     team_spreads: Mapping[str, Any] | None = None,
     role_flags: Mapping[str, str] | None = None,
+    thin_wr_cap: float | None = DEFAULT_THIN_WR_EXPOSURE,
 ) -> list[Any]:
     """Generate pydfs lineup objects without writing them."""
 
@@ -1611,6 +1708,7 @@ def generate_lineups(
         exposure_config=exposure_config,
         team_spreads=team_spreads,
         role_flags=role_flags,
+        thin_wr_cap=thin_wr_cap,
     )
     _print_presolve_exposure(
         overrides,
@@ -1703,6 +1801,7 @@ def optimize_lineups(
     exposure_config: Mapping[str, Any] | None = None,
     team_spreads: Mapping[str, Any] | None = None,
     role_flags: Mapping[str, str] | None = None,
+    thin_wr_cap: float | None = DEFAULT_THIN_WR_EXPOSURE,
 ) -> int:
     """Optimize lineups from a pydfs CSV and return the number written."""
 
@@ -1734,6 +1833,7 @@ def optimize_lineups(
         exposure_config=exposure_config,
         team_spreads=team_spreads,
         role_flags=role_flags,
+        thin_wr_cap=thin_wr_cap,
     )
     written = write_lineup_artifacts(lineups, out_path, site_key)
     from ceminidfs.export.review_reports import maybe_write_review_reports

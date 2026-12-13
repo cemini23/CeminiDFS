@@ -2011,6 +2011,15 @@ def _add_prelock_gate_arguments(parser: argparse.ArgumentParser) -> None:
         help="Desk scratch CSV. A hard status in this file removes the player.",
     )
     parser.add_argument(
+        "--roster-whitelist",
+        type=Path,
+        default=None,
+        help=(
+            "Active roster whitelist CSV. An untagged salary row that is missing "
+            "from this file is removed."
+        ),
+    )
+    parser.add_argument(
         "--qb-starters-csv",
         type=Path,
         default=None,
@@ -2049,6 +2058,7 @@ def _prelock_config(args: argparse.Namespace) -> dict[str, Any]:
     }
     for source, key in (
         ("scratch_csv", "scratch_csv"),
+        ("roster_whitelist", "roster_whitelist_csv"),
         ("qb_starters_csv", "qb_starters_csv"),
         ("archive_dir", "archive_dir"),
         ("slate_date", "slate_date"),
@@ -2081,7 +2091,21 @@ def _add_optimizer_build_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--lock", action="append", default=[], help="Force a player into every lineup")
     parser.add_argument("--exclude", action="append", default=[], help="Remove a player from the pool")
-    parser.add_argument("--max-exposure", type=float, default=None, help="Max player exposure 0-1")
+    parser.add_argument(
+        "--max-exposure",
+        type=float,
+        default=None,
+        help="Max player exposure 0-1. The omitted default is 0.30",
+    )
+    parser.add_argument(
+        "--thin-wr-cap",
+        type=float,
+        default=None,
+        help=(
+            "Max exposure for a non-starter or thin-role WR (0-1). "
+            "The default is 0.15. Questionable players stay in the pool"
+        ),
+    )
     parser.add_argument(
         "--max-team-exposure",
         type=float,
@@ -2297,6 +2321,7 @@ def _assert_bundle_upload(config: Mapping[str, Any], args: argparse.Namespace) -
         salary_path,
         scratch_csv=config.get("scratch_csv"),
         qb_starters_csv=config.get("qb_starters_csv"),
+        roster_whitelist_csv=config.get("roster_whitelist_csv"),
         exclude_players=config.get("exclude_players"),
         questionable_policy=str(config.get("include_questionable_policy") or "keep"),
         slate_date=config.get("slate_date"),
@@ -2348,6 +2373,8 @@ def _optimizer_build_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides["excludes"] = list(args.exclude)
     if getattr(args, "max_exposure", None) is not None:
         overrides["max_exposure"] = args.max_exposure
+    if getattr(args, "thin_wr_cap", None) is not None:
+        overrides["thin_wr_exposure"] = args.thin_wr_cap
     if getattr(args, "max_team_exposure", None) is not None:
         overrides["max_team_exposure"] = args.max_team_exposure
     if getattr(args, "max_repeating_players", None) is not None:

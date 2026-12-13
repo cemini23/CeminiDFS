@@ -72,12 +72,30 @@ FANDUEL_TO_ESPN_TEAM = {
 
 
 def normalize_team_abbr(value: object) -> str:
-    """Return the ESPN team code for a FanDuel or box-score code."""
+    """Return the ESPN team code for a FanDuel or box-score code.
+
+    ``JAC`` and ``JAX`` both become ``JAX``. ``WAS`` and ``WSH`` both become
+    ``WSH``. ``LA`` and ``LAR`` both become ``LAR``.
+    """
 
     token = str(value or "").strip().upper()
     if not token:
         return ""
     return FANDUEL_TO_ESPN_TEAM.get(token, token)
+
+
+def normalize_actuals_teams(actuals: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy whose ``team`` column uses the ESPN join code.
+
+    The salary slate and the box score must share one code before the team
+    match. A missing team column is left unchanged.
+    """
+
+    if actuals.empty or "team" not in actuals.columns:
+        return actuals
+    frame = actuals.copy()
+    frame["team"] = frame["team"].map(normalize_team_abbr)
+    return frame
 
 
 def default_salary_path(season: int, week: int) -> Path:
@@ -179,7 +197,7 @@ def book_exposure_by_team(
 def top_scorer_by_team(pbp: pd.DataFrame, season: int, week: int) -> dict[str, tuple[str, float]]:
     """Return the best actual FanDuel scorer per team for one week."""
 
-    actuals = actual_week_fantasy_points(pbp, season, week)
+    actuals = normalize_actuals_teams(actual_week_fantasy_points(pbp, season, week))
     if actuals.empty:
         return {}
     points = pd.to_numeric(actuals.get("fd_actual"), errors="coerce")
@@ -334,6 +352,30 @@ def _rollup_table(rollup: pd.DataFrame) -> list[str]:
     return lines
 
 
+def zero_exposure_teams(coverage: pd.DataFrame) -> list[str]:
+    """Return slate teams with no rostered player, in table order."""
+
+    if coverage.empty or "zero_exposure" not in coverage.columns:
+        return []
+    names: list[str] = []
+    for _, row in coverage.iterrows():
+        if bool(row["zero_exposure"]):
+            names.append(str(row["team"]))
+    return names
+
+
+def format_soft_fade_review(coverage: pd.DataFrame) -> str:
+    """Return one line that names every zero-exposure slate team.
+
+    The line is a review. It does not remove a team from the book.
+    """
+
+    teams = zero_exposure_teams(coverage)
+    if not teams:
+        return "soft-fade review: zero-exposure slate teams: none"
+    return "soft-fade review: zero-exposure slate teams: " + ", ".join(teams)
+
+
 def _summary_lines(coverage: pd.DataFrame, threshold: float) -> list[str]:
     slate_n = len(coverage)
     zero_n = int(coverage["zero_exposure"].sum())
@@ -369,6 +411,13 @@ def render_week_report(
         "## Counts",
         "",
         *_summary_lines(coverage, threshold),
+        "",
+        "## Soft-fade review",
+        "",
+        format_soft_fade_review(coverage),
+        "",
+        "A zero-exposure team stays in this list for review. The report does not",
+        "remove its players.",
         "",
         "## Per team",
         "",
@@ -743,13 +792,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("--week is required unless --season-rollup is set")
         salary_path = args.salary or default_salary_path(args.season, args.week)
         lineups_path = args.lineups or default_lineups_path(args.season, args.week)
-        coverage = team_coverage(
-            args.week,
-            salary_path,
-            lineups_path,
-            season=args.season,
-            threshold=args.threshold,
-        )
+        try:
+            coverage = team_coverage(
+                args.week,
+                salary_path,
+                lineups_path,
+                season=args.season,
+                threshold=args.threshold,
+            )
+        except FileNotFoundError as exc:
+            if not Path(salary_path).is_file() or not Path(lineups_path).is_file():
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
+            print(f"actuals unavailable: {exc}", file=sys.stderr)
+            coverage = _coverage_without_actuals(
+                args.week,
+                salary_path,
+                lineups_path,
+                season=args.season,
+            )
+        print(format_soft_fade_review(coverage))
         path = write_week_report(
             args.season,
             args.week,

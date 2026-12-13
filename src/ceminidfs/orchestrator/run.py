@@ -371,6 +371,7 @@ def _run_optimize(input_path: Path, output_path: Path, count: int, config: Mappi
         salary_path,
         scratch_csv=config.get("scratch_csv"),
         qb_starters_csv=config.get("qb_starters_csv"),
+        roster_whitelist_csv=config.get("roster_whitelist_csv"),
         exclude_players=config.get("exclude_players"),
         questionable_policy=str(config.get("include_questionable_policy") or "keep"),
         slate_date=config.get("slate_date"),
@@ -573,6 +574,9 @@ def _optimize_build_kwargs(config: Mapping[str, Any]) -> dict[str, Any]:
         kwargs["excludes"] = list(excludes)
     if config.get("max_exposure") is not None:
         kwargs["max_exposure"] = config.get("max_exposure")
+    thin_wr = config.get("thin_wr_exposure", 0.15)
+    if thin_wr is not None:
+        kwargs["thin_wr_cap"] = float(thin_wr)
     if config.get("max_team_exposure") is not None:
         kwargs["max_team_exposure"] = config.get("max_team_exposure")
     if config.get("min_salary") is not None:

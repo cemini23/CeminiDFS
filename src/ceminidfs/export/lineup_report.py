@@ -9,6 +9,9 @@ from typing import Any, Iterable
 DST_POSITIONS = frozenset({"D", "DEF", "DST"})
 QUESTIONABLE_TOKENS = frozenset({"Q", "QUESTIONABLE"})
 DEFAULT_TEAM_EXPOSURE_WARN = 0.5
+CONCENTRATION_SHARE = 0.20
+LOW_CEILING_POINTS = 8.0
+_LOW_CEILING_POSITIONS = frozenset({"RB", "WR", "TE"})
 
 def lineup_players(lineup: Any) -> list[Any]:
     players = getattr(lineup, "players", None)
@@ -294,10 +297,90 @@ def _overlap_section(shown_lineups: list[Any]) -> list[str]:
     return lines
 
 
+def _player_number(player: Any, names: tuple[str, ...]) -> float | None:
+    for name in names:
+        raw = getattr(player, name, None)
+        if raw in (None, ""):
+            continue
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _concentration_context(player: Any) -> str:
+    """Return position, projection, ceiling, and role text for one player."""
+
+    positions = sorted(player_positions(player))
+    pos = "/".join(positions) if positions else "pos n/a"
+    projection = _player_number(player, ("fppg", "proj_fd_pts", "projection"))
+    ceiling = _player_number(player, ("ceiling", "proj_ceiling", "fppg_ceiling"))
+    role = ""
+    for attr in ("role_flags", "role"):
+        text = str(getattr(player, attr, "") or "").strip()
+        if text:
+            role = text
+            break
+    proj_text = "proj n/a" if projection is None else f"proj {projection:.2f}"
+    ceil_text = "ceiling n/a" if ceiling is None else f"ceiling {ceiling:.2f}"
+    role_text = f"role {role}" if role else "role n/a"
+    low = ""
+    if (
+        projection is not None
+        and projection < LOW_CEILING_POINTS
+        and _LOW_CEILING_POSITIONS.intersection(positions)
+    ):
+        low = " LOW-CEILING"
+    return f"pos {pos}  {proj_text}  {ceil_text}  {role_text}{low}"
+
+
+def concentration_rows(lineups: Iterable[Any]) -> list[tuple[str, int, float, str]]:
+    """Return players at or above 20% with role and ceiling context.
+
+    Each row is ``(name, count, share, context)``. A low-ceiling RB, WR, or TE
+    carries the ``LOW-CEILING`` mark in the context.
+    """
+
+    pool = list(lineups)
+    if not pool:
+        return []
+    counts: Counter[str] = Counter()
+    sample: dict[str, Any] = {}
+    for lineup in pool:
+        seen: set[str] = set()
+        for player in lineup_players(lineup):
+            name = player_name(player)
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            counts[name] += 1
+            sample.setdefault(name, player)
+    total = len(pool)
+    rows = [
+        (name, count, count / total, _concentration_context(sample[name]))
+        for name, count in counts.items()
+        if count / total >= CONCENTRATION_SHARE
+    ]
+    rows.sort(key=lambda row: (-row[1], row[0]))
+    return rows
+
+
 def _player_exposure_section(pool: list[Any]) -> list[str]:
     lines = ["", "Player exposure"]
     for name, count, share in player_exposure_rows(pool)[:25]:
         lines.append(f"  {share:5.0%}  {count:3d}  {name}")
+    return lines
+
+
+def _concentration_section(pool: list[Any]) -> list[str]:
+    lines = ["", f"Concentration (players at or above {CONCENTRATION_SHARE:.0%})"]
+    rows = concentration_rows(pool)
+    if not rows:
+        lines.append("  none")
+        return lines
+    for name, count, share, context in rows:
+        lines.append(f"  {share:5.0%}  {count:3d}  {name}  {context}")
     return lines
 
 
@@ -363,6 +446,7 @@ def format_lineup_report(
 
     lines.extend(_overlap_section(shown_lineups))
     lines.extend(_player_exposure_section(pool))
+    lines.extend(_concentration_section(pool))
 
     lines.extend(_team_exposure_section(pool, max_team_exposure))
 

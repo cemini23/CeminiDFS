@@ -87,6 +87,10 @@ exposure_tiers:
     cap: 0.10
   role_cliff_cap: 0.10
   player_overrides: {}
+# Thin-role and non-starter WR exposure. Questionable players stay in the pool.
+# 0.15 is 22 lineups in a 150-lineup book. A value of 1 turns the cap off.
+# The omitted player cap in the optimizer is 0.30. An explicit --max-exposure wins.
+thin_wr_exposure: 0.15
 # Build-time gates. The reports name these risks; the gates refuse them.
 # The GPP profile turns them on. A profile gate value replaces a scalar here.
 gates:

@@ -306,6 +306,10 @@ class SlatePlayer:
     effective_status: str = ""
     hard_excluded: bool = False
     exclude_reason: str = ""
+    practice_status: str = ""
+    opp_implied_total: str = ""
+    ceiling: str = ""
+    role_flags: str = ""
 
 
 @dataclass
@@ -388,10 +392,34 @@ def normalize_fanduel_team(team: Any) -> str:
     return FANDUEL_TEAM_ALIASES.get(token, token)
 
 
-def fold_person(value: Any) -> str:
-    """Return a case-folded name with collapsed spaces."""
+# A trailing generation marker is not part of the join. V is omitted on purpose.
+_GENERATION_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv"})
+# FanDuel prints Drew Ogletree. Injury desks print Andrew Ogletree.
+_FIRST_NAME_ALIASES = {
+    ("andrew", "ogletree"): "drew",
+}
 
-    return " ".join(str(value or "").casefold().split())
+
+def fold_person(value: Any) -> str:
+    """Return the join key for a FanDuel, whitelist, or injury name.
+
+    The key drops Jr, Sr, II, III, and IV. It drops apostrophes and periods.
+    Andrew Ogletree and Drew Ogletree share one key. The stored display name
+    stays exact.
+    """
+
+    text = str(value or "")
+    for src in ("\u2019", "\u2018", "`"):
+        text = text.replace(src, "'")
+    text = text.replace("'", "").replace(".", "")
+    parts = [part for part in text.casefold().split() if part]
+    while parts and parts[-1] in _GENERATION_SUFFIXES:
+        parts.pop()
+    if len(parts) >= 2:
+        alias = _FIRST_NAME_ALIASES.get((parts[0], parts[-1]))
+        if alias:
+            parts[0] = alias
+    return " ".join(parts)
 
 
 def fanduel_export_token(player: SlatePlayer) -> str:
@@ -411,6 +439,7 @@ def build_prelock_gate(
     questionable_policy: str = "keep",
     slate_date: str | None = None,
     lineup_path: str | Path | None = None,
+    roster_whitelist_csv: str | Path | None = None,
 ) -> PrelockGate:
     """Build the hard-exclude set from the salary file and the desk files."""
 
@@ -432,6 +461,10 @@ def build_prelock_gate(
     _apply_named_excludes(players, extra_names)
     if policy == "exclude":
         _apply_questionable_policy(players)
+    if roster_whitelist_csv:
+        allowed = load_roster_whitelist_keys(roster_whitelist_csv)
+        notes = _apply_roster_whitelist(players, allowed)
+        _log_roster_whitelist(notes)
 
     banned_ids, banned_names = _ban_sets(players, scratch_rows, backups, starters, extra_names)
     date = infer_slate_date(
@@ -1029,6 +1062,23 @@ def _load_salary_players(path: Path) -> list[SlatePlayer]:
                 fd_status=status,
                 opponent=opponent,
                 effective_status=status,
+                practice_status=_pick(
+                    row, lowered, "practice_status", "practice status", "practice"
+                ),
+                opp_implied_total=_number_text(
+                    _pick(
+                        row,
+                        lowered,
+                        "opp_implied_total",
+                        "opponent_implied_total",
+                        "opp implied total",
+                        "implied_opp_total",
+                    )
+                ),
+                ceiling=_number_text(
+                    _pick(row, lowered, "ceiling", "proj_ceiling", "fppg_ceiling")
+                ),
+                role_flags=_pick(row, lowered, "role_flags", "role flags"),
             )
             if is_prelock_hard_status(status):
                 player.hard_excluded = True
@@ -1139,6 +1189,76 @@ def _apply_backup_qbs(
             continue
         player.hard_excluded = True
         player.exclude_reason = "backup_qb"
+
+
+def load_roster_whitelist_keys(path: str | Path) -> set[str]:
+    """Return join keys from an ``active_roster_whitelist_YYYY-MM-DD.csv`` file."""
+
+    whitelist_path = Path(path)
+    if not whitelist_path.is_file():
+        raise FileNotFoundError(f"Roster whitelist CSV not found: {whitelist_path}")
+    keys: set[str] = set()
+    with whitelist_path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = list(reader.fieldnames or [])
+        if not fieldnames:
+            raise ValueError(f"Roster whitelist CSV has no header: {whitelist_path}")
+        lowered = _header_map(fieldnames)
+        for row in reader:
+            key = fold_person(_player_name(row, lowered))
+            if key:
+                keys.add(key)
+    return keys
+
+
+def _is_untagged_salary_player(player: SlatePlayer) -> bool:
+    """True when the salary row has no injury or scratch tag."""
+
+    status = player.effective_status or player.fd_status or player.scratch_status
+    return not str(status or "").strip()
+
+
+def _apply_roster_whitelist(players: list[SlatePlayer], allowed: set[str]) -> list[str]:
+    """Hard-exclude untagged salary rows that are absent from the whitelist.
+
+    A team defense is not a player roster row. A Questionable tag stays
+    flag-only. The display name on the salary row stays exact.
+    """
+
+    lines: list[str] = []
+    for player in players:
+        if player.hard_excluded:
+            continue
+        if _pos_token(player.pos) == "DST":
+            continue
+        if not _is_untagged_salary_player(player):
+            continue
+        key = fold_person(player.name)
+        if not key or key in allowed:
+            continue
+        player.hard_excluded = True
+        player.exclude_reason = "not_on_active_roster"
+        lines.append(
+            f"roster whitelist exclude: {player.name} ({player.team}) "
+            "is not on the active roster whitelist"
+        )
+    return lines
+
+
+def _log_roster_whitelist(notes: Sequence[str]) -> None:
+    """Print the whitelist result. An empty list still prints a clear line."""
+
+    if not notes:
+        print(
+            "active roster whitelist: no untagged player was missing",
+            file=sys.stderr,
+        )
+        return
+    print(
+        f"active roster whitelist: excluded {len(notes)} untagged players",
+        file=sys.stderr,
+    )
+    print("\n".join(notes), file=sys.stderr)
 
 
 def _apply_named_excludes(players: list[SlatePlayer], names: Sequence[str]) -> None:
@@ -1334,19 +1454,57 @@ def _resolved_counts(resolved: Sequence[Sequence[SlatePlayer | None]]) -> dict[s
     return counts
 
 
+def _lineup_projection(lineup: Sequence[SlatePlayer | None]) -> float | None:
+    """Return the sum of known projections. A blank cell skips that lineup."""
+
+    values: list[float] = []
+    for player in lineup:
+        if player is None:
+            continue
+        value = _projection_value(player.proj_fd_pts)
+        if value is None:
+            return None
+        values.append(value)
+    if not values:
+        return None
+    return sum(values)
+
+
+def _qb_mean_lineup_score(
+    player: SlatePlayer,
+    resolved: Sequence[Sequence[SlatePlayer | None]],
+) -> str:
+    """Return the mean projected score of lineups that roster this quarterback."""
+
+    key = _player_key(player)
+    scores: list[float] = []
+    for lineup in resolved:
+        if not any(item is not None and _player_key(item) == key for item in lineup):
+            continue
+        score = _lineup_projection(lineup)
+        if score is not None:
+            scores.append(score)
+    if not scores:
+        return "n/a"
+    return f"{sum(scores) / len(scores):.2f}"
+
+
 def _position_section(
     title: str,
     position: str,
     players: Sequence[SlatePlayer],
     resolved: Sequence[Sequence[SlatePlayer | None]],
     count: int,
+    *,
+    include_mean: bool = False,
 ) -> list[str]:
-    lines = [
-        "",
-        f"## {title}",
-        "| name | team | lineups | pct | salary |",
-        "| --- | --- | ---: | ---: | ---: |",
-    ]
+    if include_mean:
+        header = "| name | team | lineups | mean_lineup_score | pct | salary |"
+        rule = "| --- | --- | ---: | ---: | ---: | ---: |"
+    else:
+        header = "| name | team | lineups | pct | salary |"
+        rule = "| --- | --- | ---: | ---: | ---: |"
+    lines = ["", f"## {title}", header, rule]
     counts = _resolved_counts(resolved)
     rows = [
         player
@@ -1363,21 +1521,20 @@ def _position_section(
     )
     for player in rows:
         hits = counts.get(_player_key(player), 0)
-        lines.append(
-            "| "
-            + " | ".join(
-                (
-                    _md(player.name),
-                    _md(player.team),
-                    str(hits),
-                    _pct(hits, count),
-                    _md(player.salary),
-                )
-            )
-            + " |"
-        )
+        cells = [
+            _md(player.name),
+            _md(player.team),
+            str(hits),
+        ]
+        if include_mean:
+            cells.append(_qb_mean_lineup_score(player, resolved))
+        cells.extend([_pct(hits, count), _md(player.salary)])
+        lines.append("| " + " | ".join(cells) + " |")
     if not rows:
-        lines.append("|  |  | 0 | 0.0% |  |")
+        if include_mean:
+            lines.append("|  |  | 0 | n/a | 0.0% |  |")
+        else:
+            lines.append("|  |  | 0 | 0.0% |  |")
     return lines
 
 
@@ -1547,7 +1704,12 @@ CO_OCCURRENCE_SHARE = 0.10
 CO_OCCURRENCE_LIMIT = 25
 LOW_FLOOR_FPPG = 8.0
 LOW_FLOOR_EXPOSURE = 0.05
+CONCENTRATION_SHARE = 0.20
+THIN_TEAM_SHARE = 0.10
+HIGH_TOTAL_DST = 24.0
+_DNP_TOKENS = frozenset({"dnp", "did not participate"})
 _SKILL_POSITIONS = frozenset({"QB", "RB", "WR", "TE"})
+_LOW_CEILING_POSITIONS = frozenset({"RB", "WR", "TE"})
 
 
 def top_stud_warnings(
@@ -1700,6 +1862,189 @@ def low_floor_exposure_warnings(
     return warnings
 
 
+def _is_did_not_participate(status: str) -> bool:
+    token = " ".join(str(status or "").casefold().split())
+    return token in _DNP_TOKENS or "did not participate" in token
+
+
+def _number_label(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:.2f}"
+
+
+def concentration_exposure_warnings(
+    players: Sequence[SlatePlayer],
+    resolved: Sequence[Sequence[SlatePlayer | None]],
+    count: int,
+    *,
+    share: float = CONCENTRATION_SHARE,
+    floor: float = LOW_FLOOR_FPPG,
+) -> list[str]:
+    """Flag each player at or above ``share`` and show role and ceiling.
+
+    A RB, WR, or TE under ``floor`` is marked ``LOW-CEILING``. The line is a
+    review. It does not change the book.
+    """
+
+    if count <= 0:
+        return []
+    counts = _resolved_counts(resolved)
+    warnings: list[str] = []
+    ranked = sorted(players, key=lambda player: (-counts.get(_player_key(player), 0), player.name.casefold()))
+    for player in ranked:
+        hits = counts.get(_player_key(player), 0)
+        if hits / count < share:
+            continue
+        projection = _projection_value(player.proj_fd_pts)
+        ceiling = _projection_value(player.ceiling)
+        role = player.role_flags.strip() or "n/a"
+        low = ""
+        if (
+            projection is not None
+            and projection < floor
+            and _pos_token(player.pos) in _LOW_CEILING_POSITIONS
+        ):
+            low = " LOW-CEILING"
+        warnings.append(
+            f"CONCENTRATION: {player.name} {_pos_token(player.pos)} is in "
+            f"{hits}/{count} ({hits / count:.1%}). "
+            f"proj {_number_label(projection)}. ceiling {_number_label(ceiling)}. "
+            f"role {role}.{low}"
+        )
+    return warnings
+
+
+def questionable_qb_dnp_warnings(
+    players: Sequence[SlatePlayer],
+    resolved: Sequence[Sequence[SlatePlayer | None]],
+    count: int,
+) -> list[str]:
+    """Warn when a rostered Questionable QB did not practice.
+
+    The warning names backup QB exposure. It does not drop the quarterback.
+    """
+
+    if count <= 0:
+        return []
+    counts = _resolved_counts(resolved)
+    warnings: list[str] = []
+    quarterbacks = [player for player in players if _pos_token(player.pos) == "QB"]
+    for player in quarterbacks:
+        hits = counts.get(_player_key(player), 0)
+        if hits <= 0:
+            continue
+        status = player.effective_status or player.fd_status
+        if not is_questionable_status(status):
+            continue
+        if not _is_did_not_participate(player.practice_status):
+            continue
+        backups = [
+            other
+            for other in quarterbacks
+            if other.team == player.team and _player_key(other) != _player_key(player)
+        ]
+        backups.sort(key=lambda other: other.name.casefold())
+        if not backups:
+            backup_text = "no backup QB is on the slate"
+        else:
+            parts = [
+                f"{other.name} in {counts.get(_player_key(other), 0)}/{count}"
+                for other in backups
+            ]
+            backup_text = "backup QB exposure: " + "; ".join(parts)
+        warnings.append(
+            f"QUESTIONABLE_QB_DNP: {player.name} ({player.team}) is Questionable "
+            f"and Did Not Participate. {backup_text}. Flag only."
+        )
+    return warnings
+
+
+def thin_team_exposure_warnings(
+    players: Sequence[SlatePlayer],
+    resolved: Sequence[Sequence[SlatePlayer | None]],
+    count: int,
+    *,
+    share: float = THIN_TEAM_SHARE,
+    limit: int = 3,
+) -> list[str]:
+    """Warn when a slate team is in fewer than ``share`` of the lineups.
+
+    The line lists the club's top projected players who are not in the book.
+    """
+
+    if count <= 0:
+        return []
+    counts = _resolved_counts(resolved)
+    team_hits: dict[str, int] = defaultdict(int)
+    for lineup in resolved:
+        clubs = {player.team for player in lineup if player is not None and player.team}
+        for club in clubs:
+            team_hits[club] += 1
+    warnings: list[str] = []
+    teams = sorted({player.team for player in players if player.team})
+    for team in teams:
+        hits = team_hits.get(team, 0)
+        if hits / count >= share:
+            continue
+        missing = [
+            player
+            for player in players
+            if player.team == team
+            and not player.hard_excluded
+            and counts.get(_player_key(player), 0) == 0
+        ]
+        missing.sort(
+            key=lambda player: (
+                -(_projection_value(player.proj_fd_pts) or -1.0),
+                -(_salary_amount(player.salary) or 0.0),
+                player.name.casefold(),
+            )
+        )
+        shown = []
+        for player in missing[:limit]:
+            projection = _projection_value(player.proj_fd_pts)
+            proj_text = "n/a" if projection is None else f"{projection:.2f}"
+            shown.append(f"{player.name} {player.pos} proj {proj_text} salary {player.salary}")
+        listed = ", ".join(shown) if shown else "none"
+        warnings.append(
+            f"THIN_TEAM_EXPOSURE: {team} is in {hits}/{count} ({hits / count:.1%}) "
+            f"lineups. Not in the book: {listed}."
+        )
+    return warnings
+
+
+def high_total_dst_warnings(
+    players: Sequence[SlatePlayer],
+    resolved: Sequence[Sequence[SlatePlayer | None]],
+    count: int,
+    *,
+    threshold: float = HIGH_TOTAL_DST,
+) -> list[str]:
+    """Warn when a rostered defense faces a high opponent implied total.
+
+    The warning does not change a score. A blank total is skipped.
+    """
+
+    if count <= 0:
+        return []
+    counts = _resolved_counts(resolved)
+    warnings: list[str] = []
+    for player in players:
+        if _pos_token(player.pos) != "DST":
+            continue
+        if counts.get(_player_key(player), 0) <= 0:
+            continue
+        total = _projection_value(player.opp_implied_total)
+        if total is None or total < float(threshold):
+            continue
+        warnings.append(
+            f"HIGH_TOTAL_DST: {player.name} ({player.team}) faces an opponent "
+            f"implied total {total:.1f} at or above {float(threshold):.1f}. Flag only."
+        )
+    return warnings
+
+
 def _warning_section(title: str, warnings: Sequence[str], empty: str) -> list[str]:
     lines = ["", f"## {title}"]
     if warnings:
@@ -1823,7 +2168,16 @@ def _exposure_text(
         )
     if not role_cliff_rows:
         lines.append("|  |  |  |  |  | none |")
-    lines.extend(_position_section("Quarterbacks", "QB", pool_players, resolved, count))
+    lines.extend(
+        _position_section(
+            "Quarterbacks",
+            "QB",
+            pool_players,
+            resolved,
+            count,
+            include_mean=True,
+        )
+    )
     lines.extend(_position_section("Defenses", "DST", pool_players, resolved, count))
     lines.extend(_stacks_section(pool_players, resolved, count))
     lines.extend(_salary_left_section(resolved, count))
@@ -1838,6 +2192,34 @@ def _exposure_text(
         _warning_section(
             "Low-floor exposure",
             low_floor_exposure_warnings(pool_players, resolved, count),
+            "none",
+        )
+    )
+    lines.extend(
+        _warning_section(
+            "Concentration",
+            concentration_exposure_warnings(pool_players, resolved, count),
+            "none",
+        )
+    )
+    lines.extend(
+        _warning_section(
+            "Questionable QB DNP",
+            questionable_qb_dnp_warnings(pool_players, resolved, count),
+            "none",
+        )
+    )
+    lines.extend(
+        _warning_section(
+            "Thin team exposure",
+            thin_team_exposure_warnings(pool_players, resolved, count),
+            "none",
+        )
+    )
+    lines.extend(
+        _warning_section(
+            "High-total defense",
+            high_total_dst_warnings(pool_players, resolved, count),
             "none",
         )
     )

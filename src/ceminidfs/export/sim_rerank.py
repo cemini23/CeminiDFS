@@ -18,6 +18,7 @@ from ._sim_kernel import (
 from .lineup_report import format_lineup_report, write_lineup_report
 from .optimize import (
     DEFAULT_MAX_EXPOSURE,
+    DEFAULT_THIN_WR_EXPOSURE,
     TEAM_DART_LOG,
     enforce_named_min_counts,
     merged_exposure_overrides,
@@ -423,6 +424,7 @@ def optimize_with_sim_rerank(
         exposure_config=kwargs.get("exposure_config"),
         spreads=kwargs.get("team_spreads"),
         role_flags=role_flags,
+        thin_wr_cap=kwargs.get("thin_wr_cap", DEFAULT_THIN_WR_EXPOSURE),
     )
     selected = rerank_lineups(
         candidate_lineups,
