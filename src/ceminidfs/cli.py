@@ -251,6 +251,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fetch.set_defaults(handler=_cmd_fetch)
 
+    gates = subparsers.add_parser(
+        "fetch-gates",
+        help="Write the active roster whitelist and the QB starter CSV from ESPN",
+    )
+    gates.add_argument("--date", required=True, help="Slate date YYYY-MM-DD")
+    gates.add_argument(
+        "--out-dir",
+        type=Path,
+        default=Path("dfs-slate"),
+        help="Directory for the two CSV files. The default is dfs-slate",
+    )
+    gates.add_argument(
+        "--confirm-qb",
+        action="append",
+        default=[],
+        help='Force one starter. Repeatable. Example: HOU="C.J. Stroud"',
+    )
+    gates.set_defaults(handler=_cmd_fetch_gates)
+
     project = subparsers.add_parser("project", help="Create canonical placeholder projections")
     project.add_argument("--season", type=int, required=True)
     project.add_argument("--week", type=int, required=True)
@@ -854,6 +873,27 @@ def build_parser() -> argparse.ArgumentParser:
     matchup.set_defaults(handler=_cmd_matchup)
 
     return parser
+
+
+def _cmd_fetch_gates(args: argparse.Namespace) -> int:
+    """Write the active roster whitelist and the QB starter CSV."""
+
+    import csv
+
+    from ceminidfs.data.roster_gates import fetch_and_write_gates, parse_confirm_qb
+
+    confirm = parse_confirm_qb(getattr(args, "confirm_qb", None))
+    whitelist_path, starter_path = fetch_and_write_gates(
+        args.date,
+        args.out_dir,
+        confirm_qb=confirm,
+    )
+    print(whitelist_path)
+    print(starter_path)
+    with starter_path.open(newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            print(f"{row['Team']}: {row['Starter']} ({row['status']})")
+    return 0
 
 
 def _cmd_fetch(args: argparse.Namespace) -> int:
