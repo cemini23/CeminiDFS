@@ -43,8 +43,17 @@ def find_recap_bundle(
     return candidates[0]
 
 
-def bundle_issues(bundle_dir: str | Path, slate_date: str) -> dict[str, str]:
-    """Return ``{letter: message}``. An empty message is a pass."""
+def bundle_issues(
+    bundle_dir: str | Path,
+    slate_date: str,
+    *,
+    expected_entries: int | None = None,
+) -> dict[str, str]:
+    """Return ``{letter: message}``. An empty message is a pass.
+
+    ``expected_entries`` adds check f. A short ``_src_lineups.csv`` fails
+    that check. Omit the argument to leave the check off.
+    """
 
     bundle = Path(bundle_dir)
     date = str(slate_date).strip()
@@ -63,14 +72,28 @@ def bundle_issues(bundle_dir: str | Path, slate_date: str) -> dict[str, str]:
         issues["d"] = f"missing or empty: {report.name}"
     if not _nonempty(snapshot):
         issues["e"] = f"missing or empty: {snapshot.name}"
+    if expected_entries is not None:
+        count = _lineup_row_count(lineups)
+        expected = int(expected_entries)
+        if count < expected:
+            issues["f"] = (
+                f"LINEUP SHORT: {lineups.name} has {count} rows. "
+                f"Expected {expected}. "
+                "A short book can leave an old lineup live on FanDuel."
+            )
+        else:
+            issues["f"] = ""
     return issues
 
 
 def format_check_report(issues: dict[str, str]) -> str:
     """Return one line per check."""
 
+    letters = list(CHECK_LABELS)
+    if "f" in issues:
+        letters.append("f")
     lines: list[str] = []
-    for letter in CHECK_LABELS:
+    for letter in letters:
         message = issues.get(letter, "missing result")
         if message:
             lines.append(f"check {letter} FAIL: {message}")
@@ -80,7 +103,7 @@ def format_check_report(issues: dict[str, str]) -> str:
 
 
 def bundle_ok(issues: dict[str, str]) -> bool:
-    return not any(issues.get(letter) for letter in CHECK_LABELS)
+    return not any(issues.get(letter) for letter in (*CHECK_LABELS, "f"))
 
 
 def mirror_bundle(
@@ -111,6 +134,18 @@ def mirror_bundle(
 
 def _nonempty(path: Path) -> bool:
     return path.is_file() and path.stat().st_size > 0
+
+
+def _lineup_row_count(path: Path) -> int:
+    """Return the number of lineup rows. The header is not a lineup."""
+
+    if not path.is_file():
+        return 0
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        rows = list(csv.reader(handle))
+    if len(rows) <= 1:
+        return 0
+    return sum(1 for row in rows[1:] if any(str(cell).strip() for cell in row))
 
 
 def _check_b(projections: Path, salary: Path) -> str:

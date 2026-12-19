@@ -25,9 +25,11 @@ from .build_gates import (
 )
 from .exposure_tiers import (
     ROLE_CLIFF_WARNING,
+    apply_low_ownership_caps,
     exposure_cap_map,
     exposure_tier_config,
     override_caps,
+    ownership_share,
     position_caps_from_config,
     tighten_exposure_map,
 )
@@ -1281,6 +1283,60 @@ def _install_core_rule(optimizer: Any, site_key: str, gates: Mapping[str, Any] |
         )
 
 
+def _attach_projected_ownership(optimizer: Any, csv_file: Path) -> None:
+    """Copy projected ownership from the CSV onto each loaded player.
+
+    pydfs does not keep the ownership column. The low-ownership cap reads
+    ``projected_ownership`` from the player.
+    """
+
+    path = Path(csv_file)
+    if not path.is_file():
+        return
+    by_id: dict[str, float] = {}
+    by_name: dict[str, float] = {}
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        lowered = {
+            str(name or "").strip().lower(): name
+            for name in (reader.fieldnames or [])
+            if str(name or "").strip()
+        }
+        own_column = None
+        for key in (
+            "projected ownership",
+            "ownership_proj",
+            "ownership",
+            "own%",
+            "own %",
+            "proj_own",
+        ):
+            if key in lowered:
+                own_column = lowered[key]
+                break
+        if own_column is None:
+            return
+        id_column = lowered.get("id")
+        for row in reader:
+            share = ownership_share(row.get(own_column))
+            if share is None:
+                continue
+            if id_column:
+                ident = str(row.get(id_column) or "").strip()
+                if ident:
+                    by_id[ident] = share
+            key = name_key(_csv_row_name(row, lowered))
+            if key:
+                by_name[key] = share
+    for player in _optimizer_pool(optimizer):
+        ident = str(getattr(player, "id", "") or "").strip()
+        share = by_id.get(ident)
+        if share is None:
+            share = by_name.get(name_key(_player_display_name(player)))
+        if share is not None:
+            player.projected_ownership = share
+
+
 def role_flags_from_csv(csv_path: str | Path) -> dict[str, str]:
     """Return ``{folded name: role_flags}`` from a normalized player CSV."""
 
@@ -1473,6 +1529,7 @@ def merged_exposure_overrides(
         position_caps=resolved_positions,
         fragility_caps=fragility_caps,
     )
+    apply_low_ownership_caps(merged, reasons, pool, exposure_config)
     for key, cap in override_caps(exposure_config).items():
         merged[key] = float(cap)
         reasons[key] = "override"
@@ -1717,6 +1774,7 @@ def generate_lineups(
 
     if role_flags is None:
         role_flags = role_flags_from_csv(csv_file)
+    _attach_projected_ownership(optimizer, csv_file)
 
     request_count, max_exposure, overrides, reasons, pair_guard = _configure_solver(
         optimizer,

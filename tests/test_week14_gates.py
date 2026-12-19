@@ -168,6 +168,44 @@ def test_check_b_rejects_fanduel_fppg_and_accepts_diy(tmp_path: Path) -> None:
     assert bundle_ok(passed) is True
 
 
+def test_expected_entries_fails_when_the_book_is_short(tmp_path: Path) -> None:
+    bundle = tmp_path / "recap_bundle_2026-12-13"
+    bundle.mkdir()
+    (bundle / "_src_fd_sun.csv").write_text(
+        "Id,Nickname,FPPG\n137707-1,Andy Dalton,5.71\n",
+        encoding="utf-8",
+    )
+    (bundle / "projections_2026-12-13.csv").write_text(
+        "player_id,proj_fd_pts,projection_source\n137707-1,11.40,diy\n",
+        encoding="utf-8",
+    )
+    (bundle / "exposure_report_2026-12-13.md").write_text("# report\n", encoding="utf-8")
+    (bundle / "prelock_roster_snapshot_2026-12-13.csv").write_text(
+        "lineup,slot,fd_id,name,team,pos\n1,QB,137707-1,Andy Dalton,ATL,QB\n",
+        encoding="utf-8",
+    )
+    lineups = bundle / "_src_lineups.csv"
+    lineups.write_text(
+        "QB\n" + "\n".join(f"137707-1:Andy Dalton" for _ in range(149)) + "\n",
+        encoding="utf-8",
+    )
+
+    short = bundle_issues(bundle, "2026-12-13", expected_entries=150)
+    assert "149" in short["f"]
+    assert "150" in short["f"]
+    assert "LINEUP SHORT" in short["f"]
+    assert bundle_ok(short) is False
+
+    lineups.write_text(
+        "QB\n" + "\n".join("137707-1:Andy Dalton" for _ in range(150)) + "\n",
+        encoding="utf-8",
+    )
+    full = bundle_issues(bundle, "2026-12-13", expected_entries=150)
+    assert full["f"] == ""
+    assert bundle_ok(full) is True
+    assert "f" not in bundle_issues(bundle, "2026-12-13")
+
+
 def test_snapshot_keeps_the_exact_fanduel_id(tmp_path: Path) -> None:
     from ceminidfs.data.availability import PrelockGate, write_prelock_roster_snapshot
 

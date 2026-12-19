@@ -256,6 +256,25 @@ _RETURN_TD_TEXT = re.compile(
 )
 _BLOCKED_KICK = re.compile(r"\bblocked\b", re.IGNORECASE)
 _SAFETY_TYPE = re.compile(r"\bsafety\b", re.IGNORECASE)
+_XP_CONTEXT = re.compile(
+    r"\b(?:extra points?|pat|xp|two[- ]points?|2[- ]points?)\b",
+    re.IGNORECASE,
+)
+_RETURN_WORD = re.compile(r"\breturn(?:ed|s)?\b", re.IGNORECASE)
+_FIELD_GOAL_TYPE = re.compile(r"field goal", re.IGNORECASE)
+_KICK_GOOD = re.compile(r"\([^)]*\bkick\b[^)]*\)", re.IGNORECASE)
+_MISS_WORDS = re.compile(r"\bno good\b|\bfailed\b|\bmissed\b|\bblocked\b", re.IGNORECASE)
+_TWO_POINT_GOOD = re.compile(
+    r"\b(?:two[- ]points?|2[- ]points?)\b.{0,40}\b(?:good|succeed(?:ed|s)?|successful|converted)\b|"
+    r"\b(?:good|successful|converted)\b.{0,40}\b(?:two[- ]points?|2[- ]points?)\b",
+    re.IGNORECASE,
+)
+_EXTRA_POINT_GOOD = re.compile(
+    r"\b(?:extra point|pat)\b.{0,40}\bgood\b|\bpat is good\b",
+    re.IGNORECASE,
+)
+# FanDuel pays this for a returned extra point or a defensive two-point return.
+_DST_EXTRA_POINT_RETURN_POINTS = 2.0
 
 
 def _type_text(play: Mapping[str, Any]) -> str:
@@ -290,13 +309,28 @@ def _count_text(value: float) -> str:
     return f"{number:g}"
 
 
+def is_defensive_extra_point_return(play: Mapping[str, Any]) -> bool:
+    """Return True for a returned extra point or a defensive two-point return.
+
+    FanDuel pays +2. The play is not a +6 touchdown.
+    """
+
+    blob = f"{_type_text(play)} {_body_text(play)}"
+    if not _XP_CONTEXT.search(blob):
+        return False
+    return bool(_RETURN_WORD.search(blob))
+
+
 def is_dst_touchdown(play: Mapping[str, Any]) -> bool:
     """Return True when the play is a defensive or special-teams touchdown.
 
     ``Fumble Recovery (Own)`` is an offensive score. A generic ``Kickoff`` or
     ``Punt`` type still counts when the play text is a return touchdown.
+    A returned extra point stays out of this count.
     """
 
+    if is_defensive_extra_point_return(play):
+        return False
     type_text = _type_text(play)
     if _OWN_FUMBLE_TD.search(type_text):
         return False
@@ -315,7 +349,10 @@ def is_dst_touchdown(play: Mapping[str, Any]) -> bool:
 def is_g1_blocked_kick(play: Mapping[str, Any]) -> bool:
     """Return True for a blocked kick that is not also a return touchdown.
 
-    The score is +2. A return touchdown stays +6 and is not counted here.
+    The score is +2. ``PAT blocked`` and ``extra point is BLOCKED`` count.
+    A blocked extra point that is also returned still counts here, because
+    FanDuel pays the block and the return as two +2 scores. A punt or
+    field-goal return touchdown stays +6 and is not counted here.
     """
 
     if is_dst_touchdown(play):
@@ -323,6 +360,8 @@ def is_g1_blocked_kick(play: Mapping[str, Any]) -> bool:
     blob = f"{_type_text(play)} {_body_text(play)}"
     if not _BLOCKED_KICK.search(blob):
         return False
+    if is_defensive_extra_point_return(play):
+        return True
     return not bool(_RETURN_TD_TEXT.search(blob))
 
 
@@ -380,12 +419,149 @@ def _opponent_abbr(game: Mapping[str, Any], team: str) -> str:
 
 
 def _points_allowed(game: Mapping[str, Any], team: str, opponent: str) -> float:
+    """Return FanDuel points allowed.
+
+    A desk record with ``pa`` keeps that number. A final score drops opponent
+    defensive touchdowns, return touchdowns, safeties, and extra-point returns.
+    Offensive touchdowns, own fumble-recovery touchdowns, field goals, extra
+    points, and two-point conversions stay in the total.
+    """
+
     if _is_desk_record(game) and "pa" in game:
         return _leading_number(game.get("pa"))
     scores = _score_by_team(game)
     if opponent in scores:
-        return scores[opponent]
-    return _leading_number(game.get("pa"))
+        raw = scores[opponent]
+    else:
+        raw = _leading_number(game.get("pa"))
+    if not opponent:
+        return raw
+    return max(0.0, raw - _excluded_points_allowed(game, opponent))
+
+
+def _play_blob(play: Mapping[str, Any]) -> str:
+    return f"{_type_text(play)} {_body_text(play)}"
+
+
+def _extra_on_score(play: Mapping[str, Any]) -> float:
+    """Return the extra point or two-point try attached to a touchdown play."""
+
+    text = _body_text(play)
+    if _TWO_POINT_GOOD.search(text):
+        return 2.0
+    if _MISS_WORDS.search(text):
+        return 0.0
+    if _KICK_GOOD.search(text) or _EXTRA_POINT_GOOD.search(text):
+        return 1.0
+    return 0.0
+
+
+def _is_touchdown_play(play: Mapping[str, Any]) -> bool:
+    if is_defensive_extra_point_return(play):
+        return False
+    blob = _play_blob(play)
+    if _SAFETY_TYPE.search(blob) or _FIELD_GOAL_TYPE.search(blob):
+        return False
+    type_text = _type_text(play)
+    if is_dst_touchdown(play) or _OFFENSE_TD_TYPE.search(type_text) or _OWN_FUMBLE_TD.search(type_text):
+        return True
+    return bool(re.search(r"\btouchdown\b", _body_text(play), re.IGNORECASE))
+
+
+def _is_standalone_extra_point(play: Mapping[str, Any]) -> bool:
+    if is_defensive_extra_point_return(play) or _is_touchdown_play(play):
+        return False
+    return bool(_XP_CONTEXT.search(_play_blob(play)))
+
+
+def _standalone_extra_points(play: Mapping[str, Any]) -> float:
+    blob = _play_blob(play)
+    if _MISS_WORDS.search(blob):
+        return 0.0
+    if re.search(r"\b(?:two[- ]points?|2[- ]points?)\b", blob, re.IGNORECASE):
+        return 2.0
+    return 1.0
+
+
+def _exclude_play_from_points_allowed(play: Mapping[str, Any]) -> bool:
+    if is_defensive_extra_point_return(play) or is_dst_touchdown(play):
+        return True
+    return bool(_SAFETY_TYPE.search(_play_blob(play)))
+
+
+def _scoreboard_points(play: Mapping[str, Any]) -> float:
+    """Return the points this play put on the scoreboard."""
+
+    if is_defensive_extra_point_return(play):
+        return _DST_EXTRA_POINT_RETURN_POINTS
+    blob = _play_blob(play)
+    if _SAFETY_TYPE.search(blob):
+        return 2.0
+    if _is_standalone_extra_point(play):
+        return _standalone_extra_points(play)
+    if _FIELD_GOAL_TYPE.search(blob):
+        if _BLOCKED_KICK.search(blob):
+            return 0.0
+        return 3.0
+    if _is_touchdown_play(play):
+        return 6.0 + _extra_on_score(play)
+    return 0.0
+
+
+def _excluded_points_allowed(game: Mapping[str, Any], opponent: str) -> float:
+    """Return opponent scoreboard points that FanDuel leaves out of points allowed."""
+
+    total = 0.0
+    drop_next_try = False
+    for play in _scoring_plays(game):
+        if _play_team(play) != opponent:
+            continue
+        if _is_standalone_extra_point(play):
+            if drop_next_try:
+                total += _standalone_extra_points(play)
+            drop_next_try = False
+            continue
+        if _exclude_play_from_points_allowed(play):
+            total += _scoreboard_points(play)
+            drop_next_try = _is_touchdown_play(play) and _extra_on_score(play) == 0.0
+            continue
+        drop_next_try = False
+    return total
+
+
+def _participant_defense_abbr(play: Mapping[str, Any], id_map: Mapping[str, str]) -> str:
+    for part in play.get("teamParticipants") or []:
+        if not isinstance(part, Mapping):
+            continue
+        if str(part.get("type") or "").strip().lower() != "defense":
+            continue
+        abbr = id_map.get(str(part.get("id") or "").strip(), "")
+        if abbr:
+            return abbr
+    return str(play.get("defense") or "").strip().upper()
+
+
+def _blocked_kick_team(
+    play: Mapping[str, Any],
+    id_map: Mapping[str, str],
+    clubs: set[str],
+) -> str:
+    """Return the defense that blocked the kick. Return an empty string otherwise."""
+
+    if not is_g1_blocked_kick(play):
+        return ""
+    explicit = _participant_defense_abbr(play, id_map)
+    if explicit:
+        return explicit
+    scorer = _play_team(play)
+    if is_defensive_extra_point_return(play) and scorer:
+        return scorer
+    if not scorer:
+        return ""
+    others = [abbr for abbr in clubs if abbr and abbr != scorer]
+    if len(others) == 1:
+        return others[0]
+    return ""
 
 
 def _team_stat_map(game: Mapping[str, Any], abbr: str) -> dict[str, float]:
@@ -509,22 +685,30 @@ def _defense_abbr(play: Mapping[str, Any], id_map: Mapping[str, str]) -> str:
     return named
 
 
-def _event_counts(game: Mapping[str, Any], team: str) -> tuple[int, int, int]:
+def _event_counts(game: Mapping[str, Any], team: str) -> tuple[int, int, int, int]:
     touchdowns = 0
     safeties = 0
+    xp_returns = 0
     for play in _scoring_plays(game):
         if _play_team(play) != team:
             continue
-        if is_dst_touchdown(play):
+        if is_defensive_extra_point_return(play):
+            xp_returns += 1
+        elif is_dst_touchdown(play):
             touchdowns += 1
-        elif _SAFETY_TYPE.search(_type_text(play)):
+        elif _SAFETY_TYPE.search(_type_text(play)) or _SAFETY_TYPE.search(_body_text(play)):
             safeties += 1
     blocked = 0
     id_map = _team_id_map(game)
+    clubs = set(_score_by_team(game))
+    clubs.add(team)
+    opponent = _opponent_abbr(game, team)
+    if opponent:
+        clubs.add(opponent)
     for play in _iter_plays(game):
-        if is_g1_blocked_kick(play) and _defense_abbr(play, id_map) == team:
+        if _blocked_kick_team(play, id_map, clubs) == team:
             blocked += 1
-    return touchdowns, safeties, blocked
+    return touchdowns, safeties, blocked, xp_returns
 
 
 def dst(game: Mapping[str, Any], team: str) -> tuple[float, str]:
@@ -532,7 +716,9 @@ def dst(game: Mapping[str, Any], team: str) -> tuple[float, str]:
 
     ``game`` is an ESPN summary or a desk team record (``pa``, ``opp``, ``ts``,
     ``pl``, ``sp``, ``plays``). Touchdowns come from scoring plays only.
-    A blocked kick that is not a return touchdown adds the G1 +2.
+    A blocked kick, including a blocked PAT, adds the G1 +2. A returned extra
+    point adds +2 and is not a touchdown. Points allowed omit opponent
+    defensive and return scores.
     """
 
     abbr = str(team or "").strip().upper()
@@ -544,7 +730,7 @@ def dst(game: Mapping[str, Any], team: str) -> tuple[float, str]:
     sacks = _sack_total(game, abbr)
     interceptions = opponent_stats.get("interceptions", 0.0)
     fumbles_lost = opponent_stats.get("fumblesLost", 0.0)
-    touchdowns, safeties, blocked = _event_counts(game, abbr)
+    touchdowns, safeties, blocked, xp_returns = _event_counts(game, abbr)
     allowed_points = fd_dst_points_allowed(allowed)
     points = (
         allowed_points
@@ -554,12 +740,14 @@ def dst(game: Mapping[str, Any], team: str) -> tuple[float, str]:
         + touchdowns * 6.0
         + safeties * 2.0
         + blocked * _DST_BLOCKED_KICK_POINTS
+        + xp_returns * _DST_EXTRA_POINT_RETURN_POINTS
     )
     note = (
         f"PA{_count_text(allowed)}->{_count_text(allowed_points)}; "
         f"{_count_text(sacks)} sack; {_count_text(interceptions)} INT; "
         f"{_count_text(fumbles_lost)} oppFL; {_count_text(touchdowns)} DST TD; "
-        f"{_count_text(safeties)} saf; {_count_text(blocked)} blkKick"
+        f"{_count_text(safeties)} saf; {_count_text(blocked)} blkKick; "
+        f"{_count_text(xp_returns)} xpRet"
     )
     return points, note
 

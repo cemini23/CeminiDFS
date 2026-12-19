@@ -12,9 +12,11 @@ Cap precedence for one player:
 4. The salary tier cap.
 5. ``None``. The caller keeps the global ``max_exposure``.
 
-The solver then takes the minimum of that cap, a position cap, and a
-fragility cap. An explicit per-player override still wins. A fragility cap
-applies only when its signal is present.
+The solver then takes the minimum of that cap, a position cap, a
+fragility cap, and the low-ownership cap. An explicit per-player override
+still wins. A fragility cap applies only when its signal is present.
+``max_exposure_low_own_cap`` applies only when projected ownership is
+present and under 5%. A missing ownership value keeps the salary tier.
 """
 
 from __future__ import annotations
@@ -45,6 +47,9 @@ DEFAULT_VALUE_CAP = 0.12
 DEFAULT_SPREAD_THRESHOLD = 10.0
 DEFAULT_BAD_GAME_SCRIPT_CAP = 0.10
 DEFAULT_ROLE_CLIFF_CAP = 0.10
+# Projected ownership under this share cannot use a core slot.
+DEFAULT_LOW_OWN_THRESHOLD = 0.05
+REASON_LOW_OWN = "low_own"
 
 
 @dataclass(frozen=True)
@@ -356,6 +361,107 @@ def fragility_caps_for_players(
     return caps
 
 
+def ownership_share(value: Any) -> float | None:
+    """Return projected ownership as a 0–1 share.
+
+    A number above 1 is a percent (``4.2`` is 4.2%). A number at or below 1
+    is already a share (``0.042`` is 4.2%). An empty value returns ``None``.
+    """
+
+    text = str(value if value is not None else "").strip().replace("%", "").replace(",", "")
+    if not text:
+        return None
+    try:
+        number = float(text)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number < 0:
+        return None
+    if number > 1:
+        return number / 100.0
+    return number
+
+
+def player_ownership_share(player: Any) -> float | None:
+    """Return one player's projected ownership share. Return ``None`` when it is absent."""
+
+    if isinstance(player, Mapping):
+        lowered = {str(key).strip().lower(): item for key, item in player.items()}
+        for key in (
+            "projected ownership",
+            "projected_ownership",
+            "ownership_proj",
+            "ownership",
+            "own%",
+            "own %",
+            "proj_own",
+            "jev_proj_own",
+        ):
+            if key in lowered and lowered[key] not in (None, ""):
+                return ownership_share(lowered[key])
+    for attribute in (
+        "projected_ownership",
+        "ownership_proj",
+        "ownership",
+        "proj_own",
+        "jev_proj_own",
+    ):
+        value = getattr(player, attribute, None)
+        if value not in (None, ""):
+            parsed = ownership_share(value)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def low_own_cap_settings(config: Mapping[str, Any] | None) -> tuple[float | None, float]:
+    """Return ``(cap, threshold share)``.
+
+    ``cap`` is ``None`` when ``max_exposure_low_own_cap`` is absent. The
+    threshold stays 5% unless ``low_own_threshold`` is set.
+    """
+
+    block = _exposure_block(config)
+    raw = block.get("max_exposure_low_own_cap")
+    if raw in (None, "", False):
+        return None, DEFAULT_LOW_OWN_THRESHOLD
+    try:
+        cap = float(raw)
+    except (TypeError, ValueError):
+        return None, DEFAULT_LOW_OWN_THRESHOLD
+    if cap <= 0:
+        return None, DEFAULT_LOW_OWN_THRESHOLD
+    threshold = ownership_share(block.get("low_own_threshold"))
+    if threshold is None:
+        threshold = DEFAULT_LOW_OWN_THRESHOLD
+    return cap, threshold
+
+
+def apply_low_ownership_caps(
+    merged: dict[str, float],
+    reasons: dict[str, str],
+    players: Iterable[Any],
+    config: Mapping[str, Any] | None,
+) -> None:
+    """Lower the cap for a player whose projected ownership is under 5%.
+
+    A player with no ownership value is unchanged. This function does not
+    raise a cap. The caller applies ``player_overrides`` after this step.
+    """
+
+    cap, threshold = low_own_cap_settings(config)
+    if cap is None:
+        return
+    for player in players:
+        share = player_ownership_share(player)
+        if share is None or share >= threshold:
+            continue
+        key = name_key(_player_name(player))
+        if not key:
+            continue
+        _tighten(merged, reasons, key, cap, REASON_LOW_OWN)
+
+
 def tighten_exposure_map(
     merged: dict[str, float],
     reasons: dict[str, str],
@@ -487,7 +593,15 @@ def _exposure_block(config: Mapping[str, Any] | None) -> dict[str, Any]:
         return dict(block)
     if any(
         key in config
-        for key in ("stud", "value", "player_overrides", "position_caps", "fragility", "enabled")
+        for key in (
+            "stud",
+            "value",
+            "player_overrides",
+            "position_caps",
+            "fragility",
+            "enabled",
+            "max_exposure_low_own_cap",
+        )
     ):
         return dict(config)
     return {}

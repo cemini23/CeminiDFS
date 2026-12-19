@@ -168,6 +168,78 @@ def test_top_stud_warning_silent_when_studs_are_exposed():
     assert top_stud_warnings(players, resolved, 10) == []
 
 
+def test_low_owned_dart_stays_under_the_core_slot_and_chalk_keeps_the_stud_tier():
+    from ceminidfs.export.optimize import merged_exposure_overrides
+
+    config = load_config(profile="gpp")["exposure_tiers"]
+    players = [
+        {
+            "name": "Emmett Johnson",
+            "position": "RB",
+            "salary": "6100",
+            "team": "LV",
+            "Projected Ownership": "3.2",
+        },
+        {
+            "name": "Kyren Williams",
+            "position": "RB",
+            "salary": "7800",
+            "team": "LAR",
+            "Projected Ownership": "4.0",
+        },
+        {
+            "name": "Chuba Hubbard",
+            "position": "RB",
+            "salary": "8000",
+            "team": "CAR",
+            "Projected Ownership": "46",
+        },
+        {"name": "No Own Back", "position": "RB", "salary": "6000", "team": "KC"},
+    ]
+
+    overrides, reasons = merged_exposure_overrides(
+        players,
+        gates=None,
+        max_exposure=0.20,
+        exposure_config=config,
+    )
+
+    assert config["max_exposure_low_own_cap"] == pytest.approx(0.10)
+    assert overrides["emmett johnson"] == pytest.approx(0.10)
+    assert reasons["emmett johnson"] == "low_own"
+    assert overrides["kyren williams"] == pytest.approx(0.10)
+    assert reasons["kyren williams"] == "low_own"
+    assert overrides["chuba hubbard"] == pytest.approx(0.35)
+    assert reasons["chuba hubbard"] == "tier:stud"
+    assert overrides["no own back"] == pytest.approx(0.20)
+
+
+def test_player_override_bypasses_the_low_own_cap():
+    from ceminidfs.export.optimize import merged_exposure_overrides
+
+    config = dict(load_config(profile="gpp")["exposure_tiers"])
+    config["player_overrides"] = {"Emmett Johnson": 0.25}
+    players = [
+        {
+            "name": "Emmett Johnson",
+            "position": "RB",
+            "salary": "6100",
+            "team": "LV",
+            "Projected Ownership": "3.2",
+        }
+    ]
+
+    overrides, reasons = merged_exposure_overrides(
+        players,
+        gates=None,
+        max_exposure=0.20,
+        exposure_config=config,
+    )
+
+    assert overrides["emmett johnson"] == pytest.approx(0.25)
+    assert reasons["emmett johnson"] == "override"
+
+
 def test_normalize_fanduel_team_folds_to_espn_form():
     from ceminidfs.data.availability import normalize_fanduel_team
 

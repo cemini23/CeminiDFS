@@ -87,6 +87,10 @@ exposure_tiers:
     cap: 0.10
   role_cliff_cap: 0.10
   player_overrides: {}
+  # A player under 5% projected ownership takes this cap. A player_overrides
+  # entry bypasses it. A missing ownership value keeps the salary tier.
+  # 0.10 is 14 lineups in a 149-lineup book. Set 0.08 for a tighter dart cap.
+  max_exposure_low_own_cap: 0.10
   # DST is not a salary tier. 0.12 is 17 lineups in a 149-lineup book.
   position_caps:
     DST: 0.12

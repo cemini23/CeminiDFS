@@ -30,9 +30,17 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Bundle directory. When omitted, search the standard recap paths.",
     )
+    parser.add_argument(
+        "--expected-entries",
+        type=int,
+        default=None,
+        help="Fail when _src_lineups.csv has fewer rows than this count.",
+    )
     args = parser.parse_args(argv)
     bundle = find_recap_bundle(args.date, ROOT, explicit=args.bundle)
-    issues = bundle_issues(bundle, args.date)
+    issues = bundle_issues(bundle, args.date, expected_entries=args.expected_entries)
+    if issues.get("f"):
+        print(issues["f"], file=sys.stderr)
     print(format_check_report(issues))
     print(f"bundle: {bundle}")
     return 0 if bundle_ok(issues) else 1
