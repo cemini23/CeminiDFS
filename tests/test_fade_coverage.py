@@ -18,6 +18,7 @@ from ceminidfs.export.pool_guards import (
 )
 from ceminidfs.pipeline.fade_coverage import (
     DEFAULT_PRODUCED_THRESHOLD,
+    discover_lineups_path,
     normalize_team_abbr,
     publish_week_fade,
     season_rollup,
@@ -433,6 +434,89 @@ def test_zero_exposure_jac_and_was_fill_the_scorer_fields(
     assert float(by_team.loc["WSH", "top_scorer_points"]) == 14.70
     assert bool(by_team.loc["WSH", "faded_and_produced"]) is False
     assert "NO_EVIDENCE" not in coverage.astype(str).to_numpy().ravel().tolist()
+
+
+def test_la_and_lar_join_from_either_side(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_points(frame: pd.DataFrame, season: int, week: int) -> pd.DataFrame:
+        return frame
+
+    monkeypatch.setattr(
+        "ceminidfs.pipeline.fade_coverage.actual_week_fantasy_points", fake_points
+    )
+
+    salary_la = _write_salary(
+        tmp_path / "la.csv",
+        [("Rams Back", "LA", "LA@ARI", 6000)],
+    )
+    lineups = _write_lineups(tmp_path / "lineups.csv", ["Rams Back"])
+    actuals_lar = _pbp_frame([("Rams Back", "LAR", 19.40)])
+    from_la = team_coverage(14, salary_la, lineups, season=2026, pbp=actuals_lar)
+    by_la = from_la.set_index("team")
+    assert "LAR" in set(by_la.index)
+    assert by_la.loc["LAR", "top_scorer_name"] == "Rams Back"
+    assert float(by_la.loc["LAR", "top_scorer_points"]) == 19.40
+    assert "NO_EVIDENCE" not in from_la.astype(str).to_numpy().ravel().tolist()
+
+    salary_lar = _write_salary(
+        tmp_path / "lar.csv",
+        [("Rams Back", "LAR", "LAR@ARI", 6000)],
+    )
+    actuals_la = _pbp_frame([("Rams Back", "LA", 19.40)])
+    from_lar = team_coverage(14, salary_lar, lineups, season=2026, pbp=actuals_la)
+    by_lar = from_lar.set_index("team")
+    assert by_lar.loc["LAR", "top_scorer_name"] == "Rams Back"
+    assert float(by_lar.loc["LAR", "top_scorer_points"]) == 19.40
+    assert "NO_EVIDENCE" not in from_lar.astype(str).to_numpy().ravel().tolist()
+
+
+def test_was_top_scorer_is_jacory_croskey_merritt_at_16_90(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    salary = _write_salary(
+        tmp_path / "was.csv",
+        [("Jacory Croskey-Merritt", "WAS", "NYG@WAS", 5800)],
+    )
+    lineups = _write_lineups(tmp_path / "lineups.csv", [])
+
+    def fake_points(frame: pd.DataFrame, season: int, week: int) -> pd.DataFrame:
+        return frame
+
+    monkeypatch.setattr(
+        "ceminidfs.pipeline.fade_coverage.actual_week_fantasy_points", fake_points
+    )
+    coverage = team_coverage(
+        14,
+        salary,
+        lineups,
+        season=2026,
+        pbp=_pbp_frame([("Jacory Croskey-Merritt", "WSH", 16.90)]),
+    )
+    by_team = coverage.set_index("team")
+
+    assert by_team.loc["WSH", "top_scorer_name"] == "Jacory Croskey-Merritt"
+    assert float(by_team.loc["WSH", "top_scorer_points"]) == 16.90
+    assert "NO_EVIDENCE" not in coverage.astype(str).to_numpy().ravel().tolist()
+
+
+def test_discover_lineups_path_reads_the_recap_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ceminidfs.pipeline.fade_coverage.PROJECT_ROOT", tmp_path)
+    recap = tmp_path / "desk-recap" / "2026-12-13"
+    recap.mkdir(parents=True)
+    target = recap / "_src_lineups.csv"
+    target.write_text("QB\n", encoding="utf-8")
+
+    found = discover_lineups_path(
+        2026,
+        14,
+        slate_date="2026-12-13",
+        recap_root=tmp_path / "desk-recap",
+    )
+
+    assert found == target
 
 
 def test_publish_week_fade_writes_markdown_and_csv(

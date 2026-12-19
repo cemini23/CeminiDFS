@@ -236,7 +236,7 @@ def test_lineup_generation_writes_projections_and_exposure(
     header = projections.read_text(encoding="utf-8").splitlines()[0]
     assert header == (
         "player_id,name,team,pos,salary,proj_fd_pts,ownership_proj,injury_status,"
-        "exposure_cap_applied,role_flags"
+        "exposure_cap_applied,role_flags,projection_source"
     )
     rows = list(csv.DictReader(projections.open(encoding="utf-8")))
     etienne = next(row for row in rows if row["player_id"] == "136490-100")

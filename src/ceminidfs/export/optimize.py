@@ -28,6 +28,8 @@ from .exposure_tiers import (
     exposure_cap_map,
     exposure_tier_config,
     override_caps,
+    position_caps_from_config,
+    tighten_exposure_map,
 )
 from .lineup_report import format_lineup_report, write_lineup_report
 from .normalize import SHOWDOWN_SITES, normalize_site
@@ -1422,13 +1424,16 @@ def merged_exposure_overrides(
     spreads: Mapping[str, Any] | None = None,
     role_flags: Mapping[str, str] | None = None,
     thin_wr_cap: float | None = DEFAULT_THIN_WR_EXPOSURE,
+    position_caps: Mapping[str, float] | None = None,
+    fragility_caps: Mapping[str, float] | None = None,
 ) -> tuple[dict[str, float], dict[str, str]]:
     """Return ``({folded name: cap}, {folded name: reason})``.
 
     A salary tier or a guard sets the cap for a skill player. The exposure
     hatch then applies only to a player the tiers do not name, such as a DST.
     A thin-role WR takes the lower of his current cap and ``thin_wr_cap``.
-    An explicit per-player override always wins.
+    A position cap and a fragility cap can only lower the number. An explicit
+    per-player override always wins.
     """
 
     pool = list(players)
@@ -1456,6 +1461,18 @@ def merged_exposure_overrides(
         if current is None or float(cap) < float(current):
             merged[key] = float(cap)
             reasons[key] = THIN_ROLE_REASON
+    resolved_positions = (
+        position_caps
+        if position_caps is not None
+        else position_caps_from_config(exposure_config)
+    )
+    tighten_exposure_map(
+        merged,
+        reasons,
+        pool,
+        position_caps=resolved_positions,
+        fragility_caps=fragility_caps,
+    )
     for key, cap in override_caps(exposure_config).items():
         merged[key] = float(cap)
         reasons[key] = "override"
@@ -1506,6 +1523,8 @@ def _configure_solver(
     team_spreads: Mapping[str, Any] | None = None,
     role_flags: Mapping[str, str] | None = None,
     thin_wr_cap: float | None = DEFAULT_THIN_WR_EXPOSURE,
+    position_caps: Mapping[str, float] | None = None,
+    fragility_caps: Mapping[str, float] | None = None,
 ) -> tuple[int, float | None, dict[str, float], dict[str, str], bool]:
     _apply_repeating_limits(
         optimizer,
@@ -1539,6 +1558,8 @@ def _configure_solver(
         spreads=team_spreads,
         role_flags=role_flags,
         thin_wr_cap=thin_wr_cap,
+        position_caps=position_caps,
+        fragility_caps=fragility_caps,
     )
     request_count = count
     _apply_solver_exposure_hatch(
@@ -1653,6 +1674,8 @@ def generate_lineups(
     team_spreads: Mapping[str, Any] | None = None,
     role_flags: Mapping[str, str] | None = None,
     thin_wr_cap: float | None = DEFAULT_THIN_WR_EXPOSURE,
+    position_caps: Mapping[str, float] | None = None,
+    fragility_caps: Mapping[str, float] | None = None,
 ) -> list[Any]:
     """Generate pydfs lineup objects without writing them."""
 
@@ -1709,6 +1732,8 @@ def generate_lineups(
         team_spreads=team_spreads,
         role_flags=role_flags,
         thin_wr_cap=thin_wr_cap,
+        position_caps=position_caps,
+        fragility_caps=fragility_caps,
     )
     _print_presolve_exposure(
         overrides,
@@ -1802,6 +1827,8 @@ def optimize_lineups(
     team_spreads: Mapping[str, Any] | None = None,
     role_flags: Mapping[str, str] | None = None,
     thin_wr_cap: float | None = DEFAULT_THIN_WR_EXPOSURE,
+    position_caps: Mapping[str, float] | None = None,
+    fragility_caps: Mapping[str, float] | None = None,
 ) -> int:
     """Optimize lineups from a pydfs CSV and return the number written."""
 
@@ -1834,6 +1861,8 @@ def optimize_lineups(
         team_spreads=team_spreads,
         role_flags=role_flags,
         thin_wr_cap=thin_wr_cap,
+        position_caps=position_caps,
+        fragility_caps=fragility_caps,
     )
     written = write_lineup_artifacts(lineups, out_path, site_key)
     from ceminidfs.export.review_reports import maybe_write_review_reports

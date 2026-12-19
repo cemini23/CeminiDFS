@@ -19,6 +19,7 @@ HEADER = [
     "Team",
     "Salary",
     "FPPG",
+    "fd_projection",
     "Game",
     "Injury Indicator",
     "Opponent",
@@ -54,7 +55,10 @@ def _write_pool(path: Path) -> Path:
         writer.writerow(HEADER)
         for player_id, first, last, pos, team, salary, fppg, opp in POOL:
             game = f"{team}@{opp} 01:00PM ET"
-            writer.writerow([player_id, first, last, pos, team, salary, fppg, game, "", opp])
+            diy = str(int(fppg) + 5)
+            writer.writerow(
+                [player_id, first, last, pos, team, salary, fppg, diy, game, "", opp]
+            )
     return path
 
 
@@ -97,17 +101,23 @@ def test_recap_bundle_writes_four_non_empty_files(tmp_path: Path):
     lineups_copy = bundle / "_src_lineups.csv"
     projections = list(bundle.glob("projections_*.csv"))
     reports = list(bundle.glob("exposure_report_*.md"))
+    snapshots = list(bundle.glob("prelock_roster_snapshot_*.csv"))
 
     assert salary_copy.is_file() and salary_copy.stat().st_size > 0
     assert lineups_copy.is_file() and lineups_copy.stat().st_size > 0
     assert len(projections) == 1 and projections[0].stat().st_size > 0
     assert len(reports) == 1 and reports[0].stat().st_size > 0
+    assert len(snapshots) == 1 and snapshots[0].stat().st_size > 0
 
     assert salary_copy.read_bytes() == players.read_bytes()
 
     with projections[0].open(encoding="utf-8") as handle:
-        projection_ids = {row["player_id"] for row in csv.DictReader(handle)}
+        projection_rows = list(csv.DictReader(handle))
+    projection_ids = {row["player_id"] for row in projection_rows}
     assert projection_ids == {row[0] for row in POOL}
+    assert {row["projection_source"] for row in projection_rows} == {"diy"}
+    mahomes = next(row for row in projection_rows if row["player_id"] == "1")
+    assert float(mahomes["proj_fd_pts"]) == 35.0
 
     report_text = reports[0].read_text(encoding="utf-8")
     assert "## Tiered-cap audit" in report_text

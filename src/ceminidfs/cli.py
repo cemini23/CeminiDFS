@@ -2060,6 +2060,15 @@ def _add_prelock_gate_arguments(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--roster-status-csv",
+        type=Path,
+        default=None,
+        help=(
+            "Club roster status CSV. Reserve/Injured and Designated for Return "
+            "are hard excludes. Questionable stays in the pool."
+        ),
+    )
+    parser.add_argument(
         "--qb-starters-csv",
         type=Path,
         default=None,
@@ -2099,6 +2108,7 @@ def _prelock_config(args: argparse.Namespace) -> dict[str, Any]:
     for source, key in (
         ("scratch_csv", "scratch_csv"),
         ("roster_whitelist", "roster_whitelist_csv"),
+        ("roster_status_csv", "roster_status_csv"),
         ("qb_starters_csv", "qb_starters_csv"),
         ("archive_dir", "archive_dir"),
         ("slate_date", "slate_date"),
@@ -2362,6 +2372,7 @@ def _assert_bundle_upload(config: Mapping[str, Any], args: argparse.Namespace) -
         scratch_csv=config.get("scratch_csv"),
         qb_starters_csv=config.get("qb_starters_csv"),
         roster_whitelist_csv=config.get("roster_whitelist_csv"),
+        roster_status_csv=config.get("roster_status_csv"),
         exclude_players=config.get("exclude_players"),
         questionable_policy=str(config.get("include_questionable_policy") or "keep"),
         slate_date=config.get("slate_date"),

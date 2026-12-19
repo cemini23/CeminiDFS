@@ -13,7 +13,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 import pandas as pd
 
@@ -231,6 +231,7 @@ PROJECTION_COLUMNS = (
     "injury_status",
     "exposure_cap_applied",
     "role_flags",
+    "projection_source",
 )
 _LINEUP_POSITIONS = frozenset(
     {
@@ -257,14 +258,28 @@ _OPPONENT_KEYS = ("opponent", "opp", "opponent team")
 _GAME_KEYS = ("game", "game info")
 _POS_KEYS = ("position", "pos", "fd_position", "roster position")
 _SALARY_KEYS = ("salary", "fd_salary", "salaryflex")
-_PROJ_KEYS = (
+# DIY optimizer points win over FanDuel season FPPG. Check b rejects a file
+# whose only points are the FanDuel FPPG column.
+_DIY_PROJ_KEYS = (
     "proj_fd_pts",
-    "fppg",
     "fd_projection",
     "projection",
     "proj",
-    "avgpointspergame",
     "points",
+)
+_FPPG_KEYS = (
+    "fppg",
+    "avgpointspergame",
+)
+_PROJ_KEYS = _DIY_PROJ_KEYS + _FPPG_KEYS
+_ROSTER_STATUS_KEYS = (
+    "roster_status",
+    "roster status",
+    "roster designation",
+)
+_CONFIRMED_KEYS = (
+    "confirmed_active",
+    "confirmed active",
 )
 _OWN_KEYS = (
     "ownership_proj",
@@ -310,6 +325,9 @@ class SlatePlayer:
     opp_implied_total: str = ""
     ceiling: str = ""
     role_flags: str = ""
+    roster_status: str = ""
+    projection_source: str = ""
+    confirmed_active: bool = False
 
 
 @dataclass
@@ -321,6 +339,12 @@ class PrelockGate:
     banned_names: frozenset[str]
     slate_date: str
     questionable_policy: str
+    reserve_conflicts: tuple[Mapping[str, str], ...] = ()
+    t90_alerts: tuple[Mapping[str, str], ...] = ()
+    unproven_qb_teams: frozenset[str] = frozenset()
+    severe_weather_teams: frozenset[str] = frozenset()
+    thin_team_share: float = 0.10
+    questionable_dnp_cap: float = 0.08
 
     @property
     def hard_excluded(self) -> list[SlatePlayer]:
@@ -440,6 +464,11 @@ def build_prelock_gate(
     slate_date: str | None = None,
     lineup_path: str | Path | None = None,
     roster_whitelist_csv: str | Path | None = None,
+    roster_status_csv: str | Path | None = None,
+    unproven_qb_teams: Iterable[str] | None = None,
+    severe_weather_teams: Iterable[str] | None = None,
+    thin_team_share: float = 0.10,
+    questionable_dnp_cap: float = 0.08,
 ) -> PrelockGate:
     """Build the hard-exclude set from the salary file and the desk files."""
 
@@ -453,7 +482,9 @@ def build_prelock_gate(
 
     players = _load_salary_players(salary_path)
     scratch_rows = _load_scratch_rows(scratch_csv) if scratch_csv else []
-    starters, backups = _load_qb_starter_file(qb_starters_csv) if qb_starters_csv else ({}, [])
+    starters, backups, file_unproven = (
+        _read_qb_starters(qb_starters_csv) if qb_starters_csv else ({}, [], set())
+    )
     extra_names = [str(name).strip() for name in (exclude_players or []) if str(name).strip()]
 
     _apply_scratch_rows(players, scratch_rows)
@@ -461,10 +492,17 @@ def build_prelock_gate(
     _apply_named_excludes(players, extra_names)
     if policy == "exclude":
         _apply_questionable_policy(players)
+    if roster_status_csv:
+        _apply_roster_status_file(players, roster_status_csv)
+    conflicts = _apply_reserve_list(players)
     if roster_whitelist_csv:
         allowed = load_roster_whitelist_keys(roster_whitelist_csv)
         notes = _apply_roster_whitelist(players, allowed)
         _log_roster_whitelist(notes)
+    alerts = _collect_t90_alerts(players, cap=questionable_dnp_cap)
+    unproven = set(file_unproven)
+    unproven.update(_team_tokens(unproven_qb_teams))
+    weather = _team_tokens(severe_weather_teams)
 
     banned_ids, banned_names = _ban_sets(players, scratch_rows, backups, starters, extra_names)
     date = infer_slate_date(
@@ -480,6 +518,12 @@ def build_prelock_gate(
         banned_names=banned_names,
         slate_date=date,
         questionable_policy=policy,
+        reserve_conflicts=tuple(conflicts),
+        t90_alerts=tuple(alerts),
+        unproven_qb_teams=frozenset(unproven),
+        severe_weather_teams=frozenset(weather),
+        thin_team_share=float(thin_team_share),
+        questionable_dnp_cap=float(questionable_dnp_cap),
     )
 
 
@@ -616,6 +660,7 @@ def write_projections_csv(
                     "injury_status": player.effective_status,
                     "exposure_cap_applied": caps.get(player.player_id, ""),
                     "role_flags": flags.get(player.player_id, ""),
+                    "projection_source": player.projection_source,
                 }
             )
     return destination
@@ -792,6 +837,11 @@ def format_exposure_summary(gate: PrelockGate, lineup_csv: str | Path) -> str:
         title=f"exposure summary {gate.slate_date}",
         pool_players=gate.players,
         lineups=lineups,
+        unproven_teams=gate.unproven_qb_teams,
+        weather_teams=gate.severe_weather_teams,
+        thin_team_share=gate.thin_team_share,
+        reserve_conflicts=gate.reserve_conflicts,
+        t90_alerts=gate.t90_alerts,
     )
     resolved = _resolve_lineups(gate.players, lineups)
     return text + "\n\n" + _top_skill_text(gate.players, resolved, count)
@@ -824,6 +874,11 @@ def write_exposure_report(
         role_cliff_rows=role_cliff_rows or (),
         pool_players=gate.players,
         lineups=read_lineup_tokens(lineup_csv),
+        unproven_teams=gate.unproven_qb_teams,
+        weather_teams=gate.severe_weather_teams,
+        thin_team_share=gate.thin_team_share,
+        reserve_conflicts=gate.reserve_conflicts,
+        t90_alerts=gate.t90_alerts,
     )
     destination.write_text(body + "\n", encoding="utf-8")
     return destination
@@ -882,6 +937,7 @@ def finish_lineup_outputs(
         tier_rows=tier_rows,
         role_cliff_rows=role_cliff_rows,
     )
+    snapshot = write_prelock_roster_snapshot(gate, lineups_csv, out_dir)
     if archive_dir:
         archive_slate_files(
             archive_dir,
@@ -890,6 +946,7 @@ def finish_lineup_outputs(
             lineups_csv=archive_lineups_csv or lineups_csv,
         )
         _copy_file(report, Path(archive_dir) / report.name)
+        _copy_file(snapshot, Path(archive_dir) / snapshot.name)
     summary = format_exposure_summary(gate, lineups_csv)
     return projections, report, summary
 
@@ -1050,6 +1107,7 @@ def _load_salary_players(path: Path) -> list[SlatePlayer]:
             team = normalize_join_team(team_raw)
             opponent = _row_opponent(row, lowered, team)
             status = normalize_injury_status(_pick(row, lowered, *_INJURY_KEYS))
+            proj_fd_pts, projection_source = _projection_cell(row, lowered)
             player = SlatePlayer(
                 player_id=player_id,
                 name=name,
@@ -1057,13 +1115,18 @@ def _load_salary_players(path: Path) -> list[SlatePlayer]:
                 team=team,
                 pos=_pos_token(_pick(row, lowered, *_POS_KEYS)),
                 salary=_number_text(_pick(row, lowered, *_SALARY_KEYS)),
-                proj_fd_pts=_number_text(_pick(row, lowered, *_PROJ_KEYS)),
+                proj_fd_pts=proj_fd_pts,
                 ownership_proj=_number_text(_pick(row, lowered, *_OWN_KEYS)),
                 fd_status=status,
                 opponent=opponent,
                 effective_status=status,
                 practice_status=_pick(
                     row, lowered, "practice_status", "practice status", "practice"
+                ),
+                roster_status=_pick(row, lowered, *_ROSTER_STATUS_KEYS),
+                projection_source=projection_source,
+                confirmed_active=_is_confirmed_active(
+                    _pick(row, lowered, *_CONFIRMED_KEYS)
                 ),
                 opp_implied_total=_number_text(
                     _pick(
@@ -1122,11 +1185,26 @@ def _load_scratch_rows(path: str | Path) -> list[_ScratchRow]:
 
 
 def _load_qb_starter_file(path: str | Path) -> tuple[dict[str, str], list[_BackupQb]]:
+    starters, backups, _unproven = _read_qb_starters(path)
+    return starters, backups
+
+
+def _read_qb_starters(
+    path: str | Path,
+) -> tuple[dict[str, str], list[_BackupQb], set[str]]:
+    """Return starters, backup names, and teams whose starter status is unproven.
+
+    ``depth_chart`` and ``confirmed`` are not unproven. ``backup``,
+    ``unproven``, and ``started_low_attempts`` are unproven. This flag does
+    not change the backup-QB hard exclude.
+    """
+
     starter_path = Path(path)
     if not starter_path.is_file():
         raise FileNotFoundError(f"QB starter CSV not found: {starter_path}")
     starters: dict[str, str] = {}
     backups: list[_BackupQb] = []
+    unproven: set[str] = set()
     with starter_path.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
         fieldnames = list(reader.fieldnames or [])
@@ -1138,6 +1216,8 @@ def _load_qb_starter_file(path: str | Path) -> tuple[dict[str, str], list[_Backu
             starter = _pick(row, lowered, "starter", "qb", "starter_name")
             if starter:
                 starters[team] = fold_person(starter)
+            if _is_unproven_qb_status(_pick(row, lowered, "status")):
+                unproven.add(team)
             cell = _pick(row, lowered, "backups_hard_exclude", "backups hard exclude")
             for name in _split_backup_cell(cell):
                 if name == "__FLAG__":
@@ -1146,7 +1226,7 @@ def _load_qb_starter_file(path: str | Path) -> tuple[dict[str, str], list[_Backu
                         backups.append(_BackupQb(team=team, name=flagged))
                     continue
                 backups.append(_BackupQb(team=team, name=name))
-    return starters, backups
+    return starters, backups, unproven
 
 
 def _apply_scratch_rows(players: list[SlatePlayer], rows: Sequence[_ScratchRow]) -> None:
@@ -1243,6 +1323,262 @@ def _apply_roster_whitelist(players: list[SlatePlayer], allowed: set[str]) -> li
             "is not on the active roster whitelist"
         )
     return lines
+
+
+_RESERVE_PHRASES = (
+    "reserve/injured",
+    "reserve / injured",
+    "designated for return",
+    "designated to return",
+    "reserve/designated",
+    "reserve / designated",
+)
+
+
+def is_reserve_list_status(status: Any) -> bool:
+    """True when a club roster tags Reserve/Injured or Designated for Return."""
+
+    text = " ".join(str(status or "").casefold().split())
+    if not text:
+        return False
+    return any(phrase in text for phrase in _RESERVE_PHRASES)
+
+
+def _apply_roster_status_file(players: list[SlatePlayer], path: str | Path) -> None:
+    """Fill roster, practice, and confirmed-active cells from a desk CSV.
+
+    Columns: name, team, roster_status, report_status, practice, confirmed_active.
+    A present cell replaces the salary cell. FanDuel Id and Name stay exact.
+    """
+
+    status_path = Path(path)
+    if not status_path.is_file():
+        raise FileNotFoundError(f"Roster status CSV not found: {status_path}")
+    by_id, by_key, by_name = _player_indexes(players)
+    with status_path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = list(reader.fieldnames or [])
+        if not fieldnames:
+            raise ValueError(f"Roster status CSV has no header: {status_path}")
+        lowered = _header_map(fieldnames)
+        for row in reader:
+            name = _player_name(row, lowered)
+            player_id = _pick(row, lowered, *_ID_KEYS)
+            team = normalize_join_team(_pick(row, lowered, *_TEAM_KEYS))
+            player = _match_player(player_id, name, team, by_id, by_key, by_name)
+            if player is None:
+                continue
+            roster = _pick(row, lowered, *_ROSTER_STATUS_KEYS)
+            if roster:
+                player.roster_status = roster
+            report = normalize_injury_status(_pick(row, lowered, *_INJURY_KEYS))
+            if report and not player.effective_status:
+                player.effective_status = report
+                player.fd_status = player.fd_status or report
+            practice = _pick(row, lowered, "practice_status", "practice status", "practice")
+            if practice:
+                player.practice_status = practice
+            confirmed = _pick(row, lowered, *_CONFIRMED_KEYS)
+            if confirmed:
+                player.confirmed_active = _is_confirmed_active(confirmed)
+
+
+def _apply_reserve_list(players: list[SlatePlayer]) -> list[dict[str, str]]:
+    """Hard-exclude a Reserve/Injured or Designated-for-Return tag.
+
+    A Questionable hub row does not keep the player in the pool. The conflict
+    table lists that clash. A player who is already Out stays out and is not
+    listed as a conflict.
+    """
+
+    conflicts: list[dict[str, str]] = []
+    for player in players:
+        if not is_reserve_list_status(player.roster_status):
+            continue
+        report = player.effective_status or player.fd_status
+        already_hard = is_prelock_hard_status(report)
+        player.hard_excluded = True
+        if not already_hard:
+            player.exclude_reason = "reserve_list"
+            conflicts.append(
+                {
+                    "name": player.name,
+                    "team": player.team,
+                    "roster_status": player.roster_status,
+                    "report_status": report or "Questionable",
+                }
+            )
+    return conflicts
+
+
+def _collect_t90_alerts(
+    players: Sequence[SlatePlayer],
+    *,
+    cap: float,
+) -> list[dict[str, str]]:
+    """Return Questionable players who did not practice and stay in the pool.
+
+    The alert does not remove the player. ``confirmed_active`` skips the alert.
+    """
+
+    alerts: list[dict[str, str]] = []
+    for player in players:
+        if player.hard_excluded or player.confirmed_active:
+            continue
+        status = player.effective_status or player.fd_status
+        if not is_questionable_status(status):
+            continue
+        if not _is_did_not_participate(player.practice_status):
+            continue
+        alerts.append(
+            {
+                "name": player.name,
+                "team": player.team,
+                "pos": player.pos,
+                "practice": player.practice_status,
+                "cap": f"{float(cap):.2f}",
+            }
+        )
+    return alerts
+
+
+def _team_tokens(values: Iterable[str] | None) -> set[str]:
+    tokens: set[str] = set()
+    if values is None:
+        return tokens
+    if isinstance(values, str):
+        values = [part for part in values.split(",")]
+    elif isinstance(values, Mapping):
+        values = list(values.keys())
+    for value in values:
+        token = normalize_join_team(value)
+        if token:
+            tokens.add(token)
+    return tokens
+
+
+def _is_unproven_qb_status(status: Any) -> bool:
+    token = str(status or "").strip().casefold().replace(" ", "_").replace("-", "_")
+    if not token or token in {"depth_chart", "confirmed", "starter"}:
+        return False
+    return any(part in token for part in ("backup", "unproven", "low_attempt", "started_low"))
+
+
+def _is_confirmed_active(value: Any) -> bool:
+    return str(value or "").strip().casefold() in {"1", "true", "yes", "y"}
+
+
+def _projection_cell(row: Mapping[str, Any], lowered: Mapping[str, str]) -> tuple[str, str]:
+    """Return ``(points, source)``. DIY wins. FPPG is the fallback."""
+
+    diy = _number_text(_pick(row, lowered, *_DIY_PROJ_KEYS))
+    if diy:
+        return diy, "diy"
+    fppg = _number_text(_pick(row, lowered, *_FPPG_KEYS))
+    if fppg:
+        return fppg, "fanduel_fppg"
+    return "", ""
+
+
+def overlay_diy_projections(gate: PrelockGate, optimizer_csv: str | Path) -> int:
+    """Replace salary points with the optimizer CSV when the FanDuel id matches.
+
+    The overlay reads DIY columns only. It never copies FanDuel season FPPG.
+    The FanDuel id stays exact.
+    """
+
+    path = Path(optimizer_csv)
+    if not path.is_file():
+        return 0
+    by_id = {player.player_id: player for player in gate.players if player.player_id}
+    updated = 0
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        if not reader.fieldnames:
+            return 0
+        lowered = _header_map(reader.fieldnames)
+        if not any(key in lowered for key in _DIY_PROJ_KEYS):
+            return 0
+        for row in reader:
+            player_id = _pick(row, lowered, *_ID_KEYS)
+            diy = _number_text(_pick(row, lowered, *_DIY_PROJ_KEYS))
+            player = by_id.get(player_id)
+            if player is None or not diy:
+                continue
+            player.proj_fd_pts = diy
+            player.projection_source = "diy"
+            updated += 1
+    return updated
+
+
+def write_prelock_roster_snapshot(
+    gate: PrelockGate,
+    lineup_csv: str | Path,
+    output_dir: str | Path,
+) -> Path:
+    """Write one row per lineup slot. The FanDuel id is the exact cell id."""
+
+    destination = Path(output_dir) / f"prelock_roster_snapshot_{gate.slate_date}.csv"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    by_id = {player.player_id: player for player in gate.players if player.player_id}
+    with destination.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=["lineup", "slot", "fd_id", "name", "team", "pos"],
+            lineterminator="\n",
+        )
+        writer.writeheader()
+        for lineup_no, seats in enumerate(_lineup_slots(lineup_csv), start=1):
+            for slot, cell in seats:
+                name, ident = split_lineup_token(cell)
+                player = by_id.get(ident)
+                writer.writerow(
+                    {
+                        "lineup": str(lineup_no),
+                        "slot": slot,
+                        "fd_id": ident,
+                        "name": player.name if player is not None else name,
+                        "team": player.team if player is not None else "",
+                        "pos": player.pos if player is not None else slot,
+                    }
+                )
+    return destination
+
+
+def _lineup_slots(lineup_csv: str | Path) -> list[list[tuple[str, str]]]:
+    """Return ``(slot, cell)`` pairs for each lineup row."""
+
+    path = Path(lineup_csv)
+    if not path.is_file():
+        return []
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.reader(handle)
+        header = next(reader, None)
+        if not header:
+            return []
+        indexes = [
+            index
+            for index, name in enumerate(header)
+            if str(name or "").strip().upper() in _LINEUP_POSITIONS
+        ]
+        if not indexes:
+            indexes = list(range(len(header)))
+        lineups: list[list[tuple[str, str]]] = []
+        for row in reader:
+            if not any(str(cell or "").strip() for cell in row):
+                continue
+            seats = []
+            for index in indexes:
+                if index >= len(row):
+                    continue
+                cell = str(row[index] or "").strip()
+                if not cell:
+                    continue
+                slot = str(header[index] or "").strip() or str(index)
+                seats.append((slot, cell))
+            if seats:
+                lineups.append(seats)
+        return lineups
 
 
 def _log_roster_whitelist(notes: Sequence[str]) -> None:
@@ -1705,6 +2041,7 @@ CO_OCCURRENCE_LIMIT = 25
 LOW_FLOOR_FPPG = 8.0
 LOW_FLOOR_EXPOSURE = 0.05
 CONCENTRATION_SHARE = 0.20
+CORE_RISK_SHARE = 0.15
 THIN_TEAM_SHARE = 0.10
 HIGH_TOTAL_DST = 24.0
 _DNP_TOKENS = frozenset({"dnp", "did not participate"})
@@ -1863,8 +2200,18 @@ def low_floor_exposure_warnings(
 
 
 def _is_did_not_participate(status: str) -> bool:
-    token = " ".join(str(status or "").casefold().split())
-    return token in _DNP_TOKENS or "did not participate" in token
+    """True when a practice cell contains DNP or Did Not Participate.
+
+    ``DNP/DNP/DNP`` and ``DNP/LP/FP`` match. A full-practice cell does not.
+    """
+
+    text = " ".join(str(status or "").casefold().split())
+    if not text:
+        return False
+    if "did not participate" in text or text in _DNP_TOKENS:
+        return True
+    parts = re.split(r"[\s/,;|]+", text)
+    return "dnp" in parts
 
 
 def _number_label(value: float | None) -> str:
@@ -1911,6 +2258,62 @@ def concentration_exposure_warnings(
             f"{hits}/{count} ({hits / count:.1%}). "
             f"proj {_number_label(projection)}. ceiling {_number_label(ceiling)}. "
             f"role {role}.{low}"
+        )
+    return warnings
+
+
+def core_concentration_warnings(
+    players: Sequence[SlatePlayer],
+    resolved: Sequence[Sequence[SlatePlayer | None]],
+    count: int,
+    *,
+    share: float = CORE_RISK_SHARE,
+    floor: float = LOW_FLOOR_FPPG,
+    unproven_teams: Iterable[str] = (),
+    weather_teams: Iterable[str] = (),
+) -> list[str]:
+    """Flag a player above ``share`` who carries a core risk.
+
+    The risks are a backup or unproven starting quarterback, severe weather,
+    a Questionable tag, or a skill projection under ``floor``. The line does
+    not change the book. The existing 20% concentration section stays.
+    """
+
+    if count <= 0:
+        return []
+    unproven = {str(team).strip().upper() for team in unproven_teams}
+    weather = {str(team).strip().upper() for team in weather_teams}
+    counts = _resolved_counts(resolved)
+    warnings: list[str] = []
+    ranked = sorted(
+        players,
+        key=lambda player: (-counts.get(_player_key(player), 0), player.name.casefold()),
+    )
+    for player in ranked:
+        hits = counts.get(_player_key(player), 0)
+        if hits / count <= share:
+            continue
+        pos = _pos_token(player.pos)
+        reasons: list[str] = []
+        if player.team in unproven and pos in _SKILL_POSITIONS:
+            reasons.append("backup-qb")
+        if player.team in weather and pos in _SKILL_POSITIONS:
+            reasons.append("severe-weather")
+        if is_questionable_status(player.effective_status or player.fd_status):
+            reasons.append("questionable")
+        projection = _projection_value(player.proj_fd_pts)
+        if (
+            projection is not None
+            and projection < floor
+            and pos in _LOW_CEILING_POSITIONS
+        ):
+            reasons.append("low-ceiling")
+        if not reasons:
+            continue
+        warnings.append(
+            f"CORE_CONCENTRATION: {player.name} {pos} is in {hits}/{count} "
+            f"({hits / count:.1%}). proj {_number_label(projection)}. "
+            f"flags {', '.join(reasons)}."
         )
     return warnings
 
@@ -2009,7 +2412,7 @@ def thin_team_exposure_warnings(
         listed = ", ".join(shown) if shown else "none"
         warnings.append(
             f"THIN_TEAM_EXPOSURE: {team} is in {hits}/{count} ({hits / count:.1%}) "
-            f"lineups. Not in the book: {listed}."
+            f"lineups. Not in the book: {listed}. Review only. No auto-add."
         )
     return warnings
 
@@ -2045,6 +2448,52 @@ def high_total_dst_warnings(
     return warnings
 
 
+def _reserve_conflict_section(rows: Sequence[Mapping[str, str]]) -> list[str]:
+    """Return the reserve-list versus report-status table."""
+
+    lines = [
+        "",
+        "## Reserve vs report conflict",
+        "A Reserve/Injured or Designated for Return tag is a hard exclude.",
+        "The row stays here when the injury report still says Questionable.",
+        "| name | team | roster_status | report_status |",
+        "| --- | --- | --- | --- |",
+    ]
+    if not rows:
+        lines.append("|  |  |  | none |")
+        return lines
+    for row in rows:
+        lines.append(
+            "| "
+            + " | ".join(
+                (
+                    _md(row.get("name", "")),
+                    _md(row.get("team", "")),
+                    _md(row.get("roster_status", "")),
+                    _md(row.get("report_status", "")),
+                )
+            )
+            + " |"
+        )
+    return lines
+
+
+def _t90_section(rows: Sequence[Mapping[str, str]]) -> list[str]:
+    """Return the Questionable plus DNP recheck lines."""
+
+    lines = ["", "## T-90 recheck"]
+    if not rows:
+        lines.append("- none")
+        return lines
+    for row in rows:
+        lines.append(
+            f"- T90_RECHECK: {row.get('name', '')} ({row.get('team', '')}) "
+            f"{row.get('pos', '')} is Questionable and DNP ({row.get('practice', '')}). "
+            f"High-priority recheck. Cap {row.get('cap', '')} until confirmed active."
+        )
+    return lines
+
+
 def _warning_section(title: str, warnings: Sequence[str], empty: str) -> list[str]:
     lines = ["", f"## {title}"]
     if warnings:
@@ -2065,6 +2514,11 @@ def _exposure_text(
     role_cliff_rows: Sequence[Mapping[str, str]] = (),
     pool_players: Sequence[SlatePlayer] = (),
     lineups: Sequence[Sequence[str]] = (),
+    unproven_teams: Iterable[str] = (),
+    weather_teams: Iterable[str] = (),
+    thin_team_share: float = THIN_TEAM_SHARE,
+    reserve_conflicts: Sequence[Mapping[str, str]] = (),
+    t90_alerts: Sequence[Mapping[str, str]] = (),
 ) -> str:
     del slate_date
     resolved = _resolve_lineups(pool_players, lineups)
@@ -2204,6 +2658,21 @@ def _exposure_text(
     )
     lines.extend(
         _warning_section(
+            "Core and low-ceiling concentration",
+            core_concentration_warnings(
+                pool_players,
+                resolved,
+                count,
+                unproven_teams=unproven_teams,
+                weather_teams=weather_teams,
+            ),
+            "none",
+        )
+    )
+    lines.extend(_reserve_conflict_section(reserve_conflicts))
+    lines.extend(_t90_section(t90_alerts))
+    lines.extend(
+        _warning_section(
             "Questionable QB DNP",
             questionable_qb_dnp_warnings(pool_players, resolved, count),
             "none",
@@ -2212,8 +2681,13 @@ def _exposure_text(
     lines.extend(
         _warning_section(
             "Thin team exposure",
-            thin_team_exposure_warnings(pool_players, resolved, count),
-            "none",
+            thin_team_exposure_warnings(
+                pool_players,
+                resolved,
+                count,
+                share=thin_team_share,
+            ),
+            "none. A team under the floor is a review warning. The report does not add a player.",
         )
     )
     lines.extend(

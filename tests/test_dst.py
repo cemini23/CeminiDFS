@@ -39,6 +39,43 @@ def test_project_dst_fantasy_points_uses_opponent_implied_total():
     assert fd > fd_dst_points_allowed(17.0)
 
 
+def test_backup_qb_and_weather_raise_the_dst_projection_without_new_scoring_weights():
+    base, _base_dk = project_dst_fantasy_points(
+        team="IND",
+        opponent="PHI",
+        opponent_implied_total=21.0,
+    )
+    backup, _backup_dk = project_dst_fantasy_points(
+        team="IND",
+        opponent="PHI",
+        opponent_implied_total=21.0,
+        opponent_backup_qb=True,
+    )
+    weather, _weather_dk = project_dst_fantasy_points(
+        team="CHI",
+        opponent="MIA",
+        opponent_implied_total=21.0,
+        wind_mph=20,
+        gust_mph=31,
+        rain=True,
+    )
+    same, _same_dk = project_dst_fantasy_points(
+        team="IND",
+        opponent="PHI",
+        opponent_implied_total=21.0,
+        opponent_backup_qb=False,
+        wind_mph=None,
+        gust_mph=None,
+        rain=False,
+    )
+
+    assert backup > base
+    assert weather > base
+    assert same == base
+    assert fd_dst_points_allowed(24) == 0.0
+    assert fd_dst_points_allowed(0) == 10.0
+
+
 def test_apply_dst_projections_marks_model_source():
     vegas = pd.DataFrame(
         [

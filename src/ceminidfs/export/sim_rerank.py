@@ -425,6 +425,8 @@ def optimize_with_sim_rerank(
         spreads=kwargs.get("team_spreads"),
         role_flags=role_flags,
         thin_wr_cap=kwargs.get("thin_wr_cap", DEFAULT_THIN_WR_EXPOSURE),
+        position_caps=kwargs.get("position_caps"),
+        fragility_caps=kwargs.get("fragility_caps"),
     )
     selected = rerank_lineups(
         candidate_lineups,

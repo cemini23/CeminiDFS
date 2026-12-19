@@ -361,25 +361,34 @@ def _run_optimize(input_path: Path, output_path: Path, count: int, config: Mappi
         build_prelock_gate,
         finish_lineup_outputs,
         format_questionable_warning,
+        overlay_diy_projections,
         using_solver_csv,
     )
+    from ceminidfs.export.exposure_tiers import fragility_settings
     from ceminidfs.export.optimize import optimize_lineups
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     salary_path = Path(str(config.get("salary_path") or input_path))
+    fragility = fragility_settings(config)
     gate = build_prelock_gate(
         salary_path,
         scratch_csv=config.get("scratch_csv"),
         qb_starters_csv=config.get("qb_starters_csv"),
         roster_whitelist_csv=config.get("roster_whitelist_csv"),
+        roster_status_csv=config.get("roster_status_csv"),
         exclude_players=config.get("exclude_players"),
         questionable_policy=str(config.get("include_questionable_policy") or "keep"),
         slate_date=config.get("slate_date"),
         lineup_path=output_path,
+        unproven_qb_teams=_team_list(fragility.get("unproven_qb_teams")),
+        severe_weather_teams=_team_list(fragility.get("severe_weather_teams")),
+        thin_team_share=float(config.get("thin_team_exposure_floor", 0.10) or 0.10),
+        questionable_dnp_cap=float(fragility.get("questionable_dnp_cap", 0.08)),
     )
     print(format_questionable_warning(gate))
     with using_solver_csv(input_path, gate) as solver_path:
         build_kwargs = _optimize_build_kwargs(config)
+        build_kwargs.update(_fragility_build_kwargs(gate, config))
         trend_names = _friday_trend_force_names(solver_path, config)
         if trend_names:
             build_kwargs["friday_trend_keys"] = trend_names
@@ -420,9 +429,8 @@ def _run_optimize(input_path: Path, output_path: Path, count: int, config: Mappi
                 **_review_report_kwargs(config),
             )
     legacy_archive = config.get("archive_dir")
-    archive_dir = _recap_bundle_dir(config, gate) or (
-        Path(str(legacy_archive)) if legacy_archive else None
-    )
+    recap_dir = _recap_bundle_dir(config, gate)
+    archive_dir = recap_dir or (Path(str(legacy_archive)) if legacy_archive else None)
     exposure_caps: dict[str, str] = {}
     role_flag_cells: dict[str, str] = {}
     tier_rows: list[dict[str, str]] = []
@@ -431,6 +439,7 @@ def _run_optimize(input_path: Path, output_path: Path, count: int, config: Mappi
         exposure_caps, role_flag_cells, tier_rows, role_cliff_rows = _recap_maps(
             gate, config, input_path
         )
+    overlay_diy_projections(gate, input_path)
     _projections, _report, summary = finish_lineup_outputs(
         gate,
         salary_csv=salary_path,
@@ -443,8 +452,15 @@ def _run_optimize(input_path: Path, output_path: Path, count: int, config: Mappi
         tier_rows=tier_rows,
         role_cliff_rows=role_cliff_rows,
     )
-    if archive_dir is not None:
-        _assert_recap_bundle(archive_dir, gate.slate_date)
+    if recap_dir is not None:
+        _assert_recap_bundle(recap_dir, gate.slate_date, strict=True)
+        from ceminidfs.export.prelock_bundle import mirror_bundle
+
+        mirrored = mirror_bundle(recap_dir, gate.slate_date)
+        if mirrored is not None:
+            print(f"mirrored recap bundle: {mirrored}", file=sys.stderr)
+    elif archive_dir is not None:
+        _assert_recap_bundle(archive_dir, gate.slate_date, strict=False)
     print(summary)
     assert_lineups_clean(output_path, gate)
     _publish_slate_fade(config, salary_path, output_path)
@@ -549,16 +565,68 @@ def _recap_maps(
     return id_caps, id_flags, tier_rows, role_cliff_rows
 
 
-def _assert_recap_bundle(bundle_dir: Path, slate_date: str) -> None:
+def _assert_recap_bundle(bundle_dir: Path, slate_date: str, *, strict: bool = False) -> None:
     required = [
         bundle_dir / "_src_fd_sun.csv",
         bundle_dir / "_src_lineups.csv",
         bundle_dir / f"projections_{slate_date}.csv",
         bundle_dir / f"exposure_report_{slate_date}.md",
     ]
+    if strict:
+        required.append(bundle_dir / f"prelock_roster_snapshot_{slate_date}.csv")
     for path in required:
         if not path.is_file() or path.stat().st_size == 0:
             raise RuntimeError(f"recap bundle file missing or empty: {path}")
+    if not strict:
+        return
+    from ceminidfs.export.prelock_bundle import bundle_issues, bundle_ok, format_check_report
+
+    issues = bundle_issues(bundle_dir, slate_date)
+    print(format_check_report(issues), file=sys.stderr)
+    if not bundle_ok(issues):
+        failed = [
+            f"check {letter}: {message}"
+            for letter, message in issues.items()
+            if message
+        ]
+        raise RuntimeError("prelock bundle check failed: " + "; ".join(failed))
+
+
+def _team_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [part.strip() for part in value.split(",") if part.strip()]
+    if isinstance(value, Mapping):
+        return [str(item).strip() for item in value.keys() if str(item).strip()]
+    return [str(item).strip() for item in value if str(item).strip()]
+
+
+def _fragility_build_kwargs(gate: Any, config: Mapping[str, Any]) -> dict[str, Any]:
+    """Return position and fragility caps for the solver.
+
+    Salary tiers stay off unless the profile enables them. These caps are a
+    separate minimum. An explicit player override still wins inside the solver.
+    """
+
+    from ceminidfs.export.exposure_tiers import (
+        fragility_caps_for_players,
+        position_caps_from_config,
+    )
+
+    kwargs: dict[str, Any] = {}
+    positions = position_caps_from_config(config)
+    if positions:
+        kwargs["position_caps"] = positions
+    caps = fragility_caps_for_players(
+        gate.players,
+        config,
+        unproven_teams=gate.unproven_qb_teams,
+        weather_teams=gate.severe_weather_teams,
+    )
+    if caps:
+        kwargs["fragility_caps"] = caps
+    return kwargs
 
 
 def _optimize_build_kwargs(config: Mapping[str, Any]) -> dict[str, Any]:

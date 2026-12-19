@@ -112,6 +112,84 @@ def default_lineups_path(season: int, week: int) -> Path:
     return PROJECT_ROOT / "runs" / f"{season}_week_{week}" / "lineups.csv"
 
 
+# A book may live in the run folder, the slate folder, or the recap folder.
+LINEUP_FILENAMES = (
+    "lineups.csv",
+    "_src_lineups.csv",
+    "lineups_fanduel_upload.csv",
+    "lineups_fanduel_ids.csv",
+)
+DEFAULT_RECAP_ROOT = Path("/workspace/dfs-recap")
+_SLATE_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def slate_date_from_path(path: str | Path | None) -> str:
+    """Return the first YYYY-MM-DD token in a path. Return an empty string."""
+
+    match = _SLATE_DATE.search(str(path or ""))
+    return match.group(0) if match else ""
+
+
+def candidate_lineup_paths(
+    season: int,
+    week: int,
+    *,
+    slate_date: str = "",
+    recap_root: str | Path | None = None,
+) -> list[Path]:
+    """Return lineup files to try, in search order.
+
+    The search covers the run folder, the slate folder, the recap bundle, and
+    ``/workspace/dfs-recap/YYYY-MM-DD/``.
+    """
+
+    directories = [PROJECT_ROOT / "runs" / f"{season}_week_{week}"]
+    date = str(slate_date or "").strip()
+    if date:
+        directories.extend(
+            [
+                PROJECT_ROOT / "dfs-slate" / date,
+                PROJECT_ROOT / f"recap_bundle_{date}",
+                PROJECT_ROOT / "outputs" / f"recap_bundle_{date}",
+                PROJECT_ROOT / "dfs-recap" / date,
+            ]
+        )
+        if recap_root:
+            directories.append(Path(recap_root) / date)
+        directories.append(DEFAULT_RECAP_ROOT / date)
+    paths: list[Path] = []
+    seen: set[str] = set()
+    for directory in directories:
+        for name in LINEUP_FILENAMES:
+            path = directory / name
+            key = str(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            paths.append(path)
+    return paths
+
+
+def discover_lineups_path(
+    season: int,
+    week: int,
+    *,
+    slate_date: str = "",
+    recap_root: str | Path | None = None,
+) -> Path:
+    """Return the first lineup file that exists. Fall back to the run path."""
+
+    for path in candidate_lineup_paths(
+        season,
+        week,
+        slate_date=slate_date,
+        recap_root=recap_root,
+    ):
+        if path.is_file():
+            return path
+    return default_lineups_path(season, week)
+
+
 def slate_teams(salary_path: str | Path, season: int, week: int) -> list[str]:
     """Return the sorted slate teams from the salary CSV.
 
@@ -682,6 +760,20 @@ def _season_weeks(season: int, pbp: pd.DataFrame | None = None) -> list[int]:
     ]
 
 
+def _lineups_for_args(args: argparse.Namespace, salary_path: Path, week: int) -> Path:
+    """Return the explicit lineup file, or the first file the search finds."""
+
+    if args.lineups is not None:
+        return args.lineups
+    date = str(args.slate_date or "").strip() or slate_date_from_path(salary_path)
+    return discover_lineups_path(
+        args.season,
+        week,
+        slate_date=date,
+        recap_root=args.recap_root,
+    )
+
+
 def _parse_weeks(value: str | None, season: int) -> list[int]:
     if not value:
         return _season_weeks(season)
@@ -711,7 +803,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--lineups",
         type=Path,
         default=None,
-        help="Book lineups CSV (default: runs/<season>_week_<week>/lineups.csv)",
+        help=(
+            "Book lineups CSV. When omitted, search runs/, dfs-slate/, "
+            "recap_bundle_, and /workspace/dfs-recap/YYYY-MM-DD/."
+        ),
+    )
+    parser.add_argument(
+        "--slate-date",
+        default=None,
+        help="Slate date YYYY-MM-DD. Used to find the recap lineup file.",
+    )
+    parser.add_argument(
+        "--recap-root",
+        type=Path,
+        default=None,
+        help="Recap root to search (default also searches /workspace/dfs-recap).",
     )
     parser.add_argument(
         "--threshold",
@@ -743,7 +849,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             coverage_by_week: dict[int, pd.DataFrame] = {}
             for week in weeks:
                 salary_path = args.salary or default_salary_path(args.season, week)
-                lineups_path = args.lineups or default_lineups_path(args.season, week)
+                lineups_path = _lineups_for_args(args, salary_path, week)
                 coverage = team_coverage(
                     week,
                     salary_path,
@@ -791,7 +897,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.week is None:
             parser.error("--week is required unless --season-rollup is set")
         salary_path = args.salary or default_salary_path(args.season, args.week)
-        lineups_path = args.lineups or default_lineups_path(args.season, args.week)
+        lineups_path = _lineups_for_args(args, salary_path, args.week)
         try:
             coverage = team_coverage(
                 args.week,

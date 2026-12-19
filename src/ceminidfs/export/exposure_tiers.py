@@ -11,10 +11,15 @@ Cap precedence for one player:
 3. An RB on a negative game script gets ``bad_game_script_rb.cap``.
 4. The salary tier cap.
 5. ``None``. The caller keeps the global ``max_exposure``.
+
+The solver then takes the minimum of that cap, a position cap, and a
+fragility cap. An explicit per-player override still wins. A fragility cap
+applies only when its signal is present.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
@@ -253,6 +258,205 @@ def override_caps(config: Mapping[str, Any] | None) -> dict[str, float]:
     return {name_key(name): cap for name, cap in _player_overrides(block.get("player_overrides")).items()}
 
 
+# Position and fragility caps. They do not change the salary-tier numbers above.
+# DST is not a skill tier. 0.12 is 17 lineups in a 149-lineup book.
+DEFAULT_DST_POSITION_CAP = 0.12
+DEFAULT_BACKUP_QB_CAP = 0.10
+DEFAULT_QUESTIONABLE_CAP = 0.12
+DEFAULT_QUESTIONABLE_DNP_CAP = 0.08
+DEFAULT_SEVERE_WEATHER_CAP = 0.12
+_SKILL_POSITIONS = frozenset({"QB", "RB", "WR", "TE"})
+_DST_POSITIONS = frozenset({"D", "DEF", "DST"})
+
+
+def position_caps_from_config(config: Mapping[str, Any] | None) -> dict[str, float]:
+    """Return ``{position: cap}`` from ``exposure_tiers.position_caps``.
+
+    The block is read even when salary tiers are off. ``D`` and ``DEF`` use
+    the ``DST`` cap.
+    """
+
+    block = _exposure_block(config)
+    raw = block.get("position_caps")
+    if not isinstance(raw, Mapping):
+        return {}
+    caps: dict[str, float] = {}
+    for position, cap in raw.items():
+        token = _position_cap_key(position)
+        if not token:
+            continue
+        try:
+            caps[token] = float(cap)
+        except (TypeError, ValueError):
+            continue
+    return caps
+
+
+def fragility_settings(config: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Return the fragility block. Missing keys keep the documented defaults."""
+
+    block = _exposure_block(config)
+    raw = block.get("fragility")
+    if not isinstance(raw, Mapping):
+        raw = config.get("fragility") if isinstance(config, Mapping) else None
+    raw = raw if isinstance(raw, Mapping) else {}
+    return {
+        "backup_qb_cap": _float_or(raw.get("backup_qb_cap"), DEFAULT_BACKUP_QB_CAP),
+        "questionable_cap": _float_or(raw.get("questionable_cap"), DEFAULT_QUESTIONABLE_CAP),
+        "questionable_dnp_cap": _float_or(
+            raw.get("questionable_dnp_cap"),
+            DEFAULT_QUESTIONABLE_DNP_CAP,
+        ),
+        "severe_weather_cap": _float_or(raw.get("severe_weather_cap"), DEFAULT_SEVERE_WEATHER_CAP),
+        "unproven_qb_teams": raw.get("unproven_qb_teams") or [],
+        "severe_weather_teams": raw.get("severe_weather_teams") or [],
+    }
+
+
+def fragility_caps_for_players(
+    players: Iterable[Any],
+    config: Mapping[str, Any] | None,
+    *,
+    unproven_teams: Iterable[str] = (),
+    weather_teams: Iterable[str] = (),
+) -> dict[str, float]:
+    """Return ``{folded name: cap}`` for players who carry a fragility signal.
+
+    A player with no signal is omitted. ``confirmed_active`` skips the
+    Questionable and DNP caps. It does not skip a backup-QB or weather cap.
+    """
+
+    settings = fragility_settings(config)
+    unproven = {_team_token(team) for team in unproven_teams if _team_token(team)}
+    weather = {_team_token(team) for team in weather_teams if _team_token(team)}
+    caps: dict[str, float] = {}
+    for player in players:
+        name = _player_name(player)
+        key = name_key(name)
+        if not key:
+            continue
+        if _is_hard_excluded(player):
+            continue
+        position = _position_token(_player_position(player))
+        team = _team_token(_player_team(player))
+        candidates: list[float] = []
+        if position in _SKILL_POSITIONS and team in unproven:
+            candidates.append(float(settings["backup_qb_cap"]))
+        if position in _SKILL_POSITIONS and team in weather:
+            candidates.append(float(settings["severe_weather_cap"]))
+        if not _is_confirmed_active(player):
+            status = _player_status(player)
+            practice = _player_practice(player)
+            if _is_questionable(status) and _practice_is_dnp(practice):
+                candidates.append(float(settings["questionable_dnp_cap"]))
+            elif _is_questionable(status):
+                candidates.append(float(settings["questionable_cap"]))
+        if candidates:
+            caps[key] = min(candidates)
+    return caps
+
+
+def tighten_exposure_map(
+    merged: dict[str, float],
+    reasons: dict[str, str],
+    players: Iterable[Any],
+    *,
+    position_caps: Mapping[str, float] | None = None,
+    fragility_caps: Mapping[str, float] | None = None,
+) -> None:
+    """Lower a cap in place. Do not raise a cap that is already lower."""
+
+    for player in players:
+        name = _player_name(player)
+        key = name_key(name)
+        if not key or not position_caps:
+            continue
+        token = _position_cap_key(_player_position(player))
+        cap = position_caps.get(token)
+        if cap is None:
+            continue
+        _tighten(merged, reasons, key, float(cap), f"position:{token}")
+    for key, cap in (fragility_caps or {}).items():
+        folded = name_key(key)
+        if not folded:
+            continue
+        _tighten(merged, reasons, folded, float(cap), "fragility")
+
+
+def _tighten(
+    merged: dict[str, float],
+    reasons: dict[str, str],
+    key: str,
+    cap: float,
+    reason: str,
+) -> None:
+    current = merged.get(key)
+    if current is not None and float(current) <= cap:
+        return
+    merged[key] = cap
+    reasons[key] = reason
+
+
+def _position_cap_key(value: Any) -> str:
+    token = _position_token(value)
+    if token in _DST_POSITIONS:
+        return "DST"
+    return token
+
+
+def _float_or(value: Any, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _is_hard_excluded(player: Any) -> bool:
+    return bool(getattr(player, "hard_excluded", False))
+
+
+def _is_confirmed_active(player: Any) -> bool:
+    value = getattr(player, "confirmed_active", False)
+    if isinstance(value, str):
+        return value.strip().casefold() in {"1", "true", "yes", "y"}
+    return bool(value)
+
+
+def _player_status(player: Any) -> str:
+    for attribute in ("effective_status", "fd_status", "injury_status"):
+        value = getattr(player, attribute, None)
+        if value not in (None, ""):
+            return str(value)
+    if isinstance(player, Mapping):
+        for key in ("effective_status", "injury_status", "Injury Indicator"):
+            value = player.get(key)
+            if value not in (None, ""):
+                return str(value)
+    return ""
+
+
+def _player_practice(player: Any) -> str:
+    value = getattr(player, "practice_status", None)
+    if value not in (None, ""):
+        return str(value)
+    if isinstance(player, Mapping):
+        return str(player.get("practice_status") or player.get("practice") or "")
+    return ""
+
+
+def _is_questionable(status: Any) -> bool:
+    token = str(status or "").strip().upper()
+    return token in {"Q", "QUESTIONABLE"} or token.startswith("QUESTIONABLE")
+
+
+def _practice_is_dnp(status: Any) -> bool:
+    text = str(status or "").casefold()
+    if "did not participate" in text:
+        return True
+    parts = re.split(r"[\s/,;|]+", text)
+    return "dnp" in parts
+
+
 def _cap_reason(
     cfg: ExposureTierConfig,
     *,
@@ -281,7 +485,10 @@ def _exposure_block(config: Mapping[str, Any] | None) -> dict[str, Any]:
     block = config.get("exposure_tiers")
     if isinstance(block, Mapping):
         return dict(block)
-    if "stud" in config or "value" in config:
+    if any(
+        key in config
+        for key in ("stud", "value", "player_overrides", "position_caps", "fragility", "enabled")
+    ):
         return dict(config)
     return {}
 

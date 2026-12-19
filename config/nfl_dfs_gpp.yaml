@@ -48,6 +48,21 @@ exposure_tiers:
     cap: 0.10
   role_cliff_cap: 0.10
   player_overrides: {}
+  # DST is not a salary tier. 0.12 is 17 lineups in a 149-lineup book.
+  position_caps:
+    DST: 0.12
+  # A cap applies only when its signal is present. An explicit
+  # player_overrides entry still wins. Leave the team lists empty.
+  # Week 14 example, not a default: PHI with Joe Milton III.
+  fragility:
+    backup_qb_cap: 0.10
+    questionable_cap: 0.12
+    questionable_dnp_cap: 0.08
+    severe_weather_cap: 0.12
+    unproven_qb_teams: []
+    severe_weather_teams: []
+# A slate team under this share is a review warning. The report does not add a player.
+thin_team_exposure_floor: 0.10
 gates:
   core:
     enabled: true
@@ -92,6 +107,15 @@ short_slate:
       spread_threshold: 10.0
       cap: 0.10
     role_cliff_cap: 0.10
+    position_caps:
+      DST: 0.12
+    fragility:
+      backup_qb_cap: 0.10
+      questionable_cap: 0.12
+      questionable_dnp_cap: 0.08
+      severe_weather_cap: 0.12
+      unproven_qb_teams: []
+      severe_weather_teams: []
     # The operator names these six as core studs. Swift costs 6700, so the
     # salary tier alone would hold him at 35%.
     player_overrides:

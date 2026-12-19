@@ -87,6 +87,21 @@ exposure_tiers:
     cap: 0.10
   role_cliff_cap: 0.10
   player_overrides: {}
+  # DST is not a salary tier. 0.12 is 17 lineups in a 149-lineup book.
+  position_caps:
+    DST: 0.12
+  # A cap applies only when its signal is present. Leave the team lists empty.
+  # Set unproven_qb_teams before lock when a backup starts. Do not hard-code
+  # a club. Week 15 starters change.
+  fragility:
+    backup_qb_cap: 0.10
+    questionable_cap: 0.12
+    questionable_dnp_cap: 0.08
+    severe_weather_cap: 0.12
+    unproven_qb_teams: []
+    severe_weather_teams: []
+# A slate team under this share is a review warning. The report does not add a player.
+thin_team_exposure_floor: 0.10
 # Thin-role and non-starter WR exposure. Questionable players stay in the pool.
 # 0.15 is 22 lineups in a 150-lineup book. A value of 1 turns the cap off.
 # The omitted player cap in the optimizer is 0.30. An explicit --max-exposure wins.

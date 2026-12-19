@@ -1,4 +1,22 @@
-"""Team defense (DST/DEF) projection helpers."""
+"""Team defense (DST/DEF) projection helpers.
+
+Week 14 calibration (contest 137707, 149 lineups). These factors change the
+projection inputs. They do not change FanDuel scoring weights in
+``ceminidfs.models.scoring``. ``defense_multiplier`` in
+``ceminidfs.models.defense`` is an offensive EPA factor. It is not this DST
+fantasy projection.
+
+Heavy chalk defenses scored under their rates: WSH 4.00 in 14 lineups, KC 3.00
+in 14, LAR 1.00 in 13, CAR 3.00 in 13, NYG -2.00 in 10. IND, facing backup QB
+Joe Milton III, scored 18.00 in 4 lineups. CHI@MIA had 20 mph wind and 31 mph
+gusts. ATL@CLE had rain and gusts.
+
+A backup quarterback shaves 3.0 from the opponent implied total and multiplies
+event points by 1.18. Wind at or above 20 mph shaves 1.5. Gusts at or above
+30 mph shave 0.5 more. Rain shaves 1.0. Weather multiplies event points by
+1.06. Omitted flags keep the prior projection. Implied team total is already
+an input.
+"""
 
 from __future__ import annotations
 
@@ -19,6 +37,16 @@ LEAGUE_DEF_TD = 0.12
 # season; rounded to 10.0 so the smoothed points-allowed term is stable while
 # still reproducing the raw step rule as the deviation shrinks to zero.
 DST_POINTS_ALLOWED_SD = 10.0
+
+# Projection inputs only. FanDuel points-allowed tiers stay in scoring.py.
+BACKUP_QB_TOTAL_SHAVE = 3.0
+BACKUP_QB_EVENT_MULT = 1.18
+WIND_START_MPH = 20.0
+GUST_START_MPH = 30.0
+WIND_TOTAL_SHAVE = 1.5
+GUST_TOTAL_SHAVE = 0.5
+RAIN_TOTAL_SHAVE = 1.0
+WEATHER_EVENT_MULT = 1.06
 
 # FanDuel points-allowed tiers as (upper bound of opponent points, DST points).
 # The first tier covers every score at or below zero, matching the clamp inside
@@ -74,6 +102,10 @@ def project_dst_fantasy_points(
     opponent_implied_total: float,
     opponent_pass_rate: float | None = None,
     defense_event_rates: Mapping[str, float] | None = None,
+    opponent_backup_qb: bool = False,
+    wind_mph: float | None = None,
+    gust_mph: float | None = None,
+    rain: bool = False,
 ) -> tuple[float, float]:
     """Project FanDuel/DraftKings DST points from opponent scoring and event priors.
 
@@ -81,10 +113,30 @@ def project_dst_fantasy_points(
     rates (sacks, interceptions, opponent fumbles recovered, defensive TDs). It
     gives the event term real team signal; when it is missing, the league
     constants stand in.
+
+    ``opponent_backup_qb``, ``wind_mph``, ``gust_mph``, and ``rain`` adjust the
+    implied total and the event term. They do not change FanDuel scoring
+    weights. Omit them to keep the prior number.
     """
 
     del team, opponent
     implied = max(0.0, float(opponent_implied_total))
+    event_mult = 1.0
+    if opponent_backup_qb:
+        implied = max(0.0, implied - BACKUP_QB_TOTAL_SHAVE)
+        event_mult *= BACKUP_QB_EVENT_MULT
+    weather = False
+    if wind_mph is not None and float(wind_mph) >= WIND_START_MPH:
+        implied = max(0.0, implied - WIND_TOTAL_SHAVE)
+        weather = True
+    if gust_mph is not None and float(gust_mph) >= GUST_START_MPH:
+        implied = max(0.0, implied - GUST_TOTAL_SHAVE)
+        weather = True
+    if rain:
+        implied = max(0.0, implied - RAIN_TOTAL_SHAVE)
+        weather = True
+    if weather:
+        event_mult *= WEATHER_EVENT_MULT
     pass_rate = 0.565 if opponent_pass_rate is None else float(opponent_pass_rate)
     pass_rate = max(0.35, min(0.75, pass_rate))
 
@@ -97,6 +149,7 @@ def project_dst_fantasy_points(
     event_points = sacks * 1.0 + interceptions * 2.0 + recoveries * 2.0 + def_tds * 6.0
     # Pass-heavy offenses create slightly more sack/INT opportunity.
     event_points *= 0.95 + (0.1 * pass_rate)
+    event_points *= event_mult
 
     fd = pa_points + event_points
     dk = fd  # event + PA tiers align closely enough for v1
@@ -162,10 +215,15 @@ def apply_dst_projections(
             output.append(mapped)
             continue
 
+        environment = _row_environment(mapped)
         fd, dk = project_dst_fantasy_points(
             team=team,
             opponent=opponent,
             opponent_implied_total=implied,
+            opponent_backup_qb=environment[0],
+            wind_mph=environment[1],
+            gust_mph=environment[2],
+            rain=environment[3],
         )
         mapped["fd_projection"] = fd
         mapped["dk_projection"] = dk
@@ -175,6 +233,63 @@ def apply_dst_projections(
         output.append(mapped)
 
     return output
+
+
+def _truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().casefold() in {"1", "true", "yes", "y", "rain"}
+
+
+def _optional_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _row_environment(row: Mapping[str, Any]) -> tuple[bool, float | None, float | None, bool]:
+    """Return backup-QB, wind, gust, and rain flags stored on one DST row."""
+
+    return (
+        _truthy(row.get("opponent_backup_qb")),
+        _optional_float(row.get("wind_mph")),
+        _optional_float(row.get("gust_mph")),
+        _truthy(row.get("rain")),
+    )
+
+
+def _vegas_environment(
+    vegas: pd.DataFrame,
+    team: str,
+    opponent: str,
+) -> tuple[bool, float | None, float | None, bool]:
+    """Return game weather and whether the opponent quarterback is a backup.
+
+    Missing columns keep the prior projection. ``backup_qb_team`` names the
+    club whose quarterback is the backup. The defense that faces that club
+    gets the backup boost.
+    """
+
+    if vegas.empty:
+        return False, None, None, False
+    team = str(team).strip().upper()
+    opponent = str(opponent).strip().upper()
+    for _, row in vegas.iterrows():
+        home = str(row.get("home_team", "") or "").strip().upper()
+        away = str(row.get("away_team", "") or "").strip().upper()
+        if team not in {home, away}:
+            continue
+        backup = str(row.get("backup_qb_team", "") or "").strip().upper()
+        return (
+            bool(opponent) and backup == opponent,
+            _optional_float(row.get("wind_mph")),
+            _optional_float(row.get("gust_mph")),
+            _truthy(row.get("rain")),
+        )
+    return False, None, None, False
 
 
 def _is_dst_row(row: Mapping[str, Any]) -> bool:
@@ -269,12 +384,17 @@ def build_week_dst_projections(
         implied = implied_total_for_team(vegas, opponent) if opponent else None
         if implied is None:
             continue
+        backup_qb, wind_mph, gust_mph, rain = _vegas_environment(vegas, team, opponent)
         fd, dk = project_dst_fantasy_points(
             team=team,
             opponent=opponent,
             opponent_implied_total=implied,
             opponent_pass_rate=pass_rate_by_team.get(opponent),
             defense_event_rates=defense_rates_by_team.get(team),
+            opponent_backup_qb=backup_qb,
+            wind_mph=wind_mph,
+            gust_mph=gust_mph,
+            rain=rain,
         )
         rows.append(
             {
