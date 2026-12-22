@@ -29,7 +29,7 @@ from .exposure_tiers import (
     exposure_cap_map,
     exposure_tier_config,
     override_caps,
-    ownership_share,
+    ownership_percent_share,
     position_caps_from_config,
     tighten_exposure_map,
 )
@@ -55,6 +55,12 @@ from .stack_rules import (
     nfl_positions,
     parse_stack_rules,
     resolve_repeating_players,
+)
+from .stack_quality import (
+    derive_primary_pass_catchers,
+    filter_lineups_primary_stack,
+    install_primary_stack_rule,
+    load_stack_rows,
 )
 
 DEFAULT_MIN_SALARY = {
@@ -345,7 +351,92 @@ def select_with_exposure_caps(
             team_counts[team] = team_counts.get(team, 0) + 1
         if len(selected) >= final_count:
             break
-    return selected
+    return _fill_short_book(
+        lineups,
+        final_count,
+        selected,
+        player_cap=player_cap,
+        team_cap=team_cap,
+        overrides=overrides,
+    )
+
+
+def _fill_short_book(
+    lineups: list[Any],
+    final_count: int,
+    greedy: list[Any],
+    *,
+    player_cap: int | None,
+    team_cap: int | None,
+    overrides: Mapping[str, int],
+) -> list[Any]:
+    """Keep a larger legal book when the greedy pass stops short.
+
+    The highest-scoring lineup can use the last copy of two players. Two
+    lower lineups can then be legal together, and the book can reach the
+    requested count. The caps do not change.
+    """
+
+    if len(greedy) >= final_count or len(greedy) >= len(lineups):
+        return greedy
+    if player_cap is None and team_cap is None and not overrides:
+        return greedy
+    try:
+        import pulp
+    except ImportError:
+        return greedy
+
+    name_rows: list[list[str]] = []
+    team_rows: list[list[str]] = []
+    for lineup in lineups:
+        names = [
+            _exposure_name_key(name)
+            for name in _exposure_player_names(lineup)
+            if str(name).strip()
+        ]
+        name_rows.append(list(dict.fromkeys(names)))
+        team_rows.append(_exposure_teams(lineup))
+
+    problem = pulp.LpProblem("exposure_book", pulp.LpMaximize)
+    choose = [
+        pulp.LpVariable(f"lineup_{index}", cat="Binary")
+        for index in range(len(lineups))
+    ]
+    weight = len(lineups)
+    problem += pulp.lpSum((weight - index) * choose[index] for index in range(weight))
+    problem += pulp.lpSum(choose) <= final_count
+
+    by_name: dict[str, list[int]] = {}
+    for index, names in enumerate(name_rows):
+        for name in names:
+            by_name.setdefault(name, []).append(index)
+    for name, indexes in by_name.items():
+        limit = overrides.get(name, player_cap)
+        if limit is None:
+            continue
+        problem += pulp.lpSum(choose[index] for index in indexes) <= int(limit)
+
+    by_team: dict[str, list[int]] = {}
+    for index, teams in enumerate(team_rows):
+        for team in teams:
+            by_team.setdefault(team, []).append(index)
+    if team_cap is not None:
+        for indexes in by_team.values():
+            problem += pulp.lpSum(choose[index] for index in indexes) <= int(team_cap)
+
+    problem.solve(pulp.PULP_CBC_CMD(msg=False, timeLimit=30))
+    chosen = [
+        index
+        for index, variable in enumerate(choose)
+        if variable.value() is not None and variable.value() > 0.5
+    ]
+    if len(chosen) <= len(greedy):
+        return greedy
+    print(
+        f"exposure fill: greedy kept {len(greedy)}; solver kept {len(chosen)}",
+        file=sys.stderr,
+    )
+    return [lineups[index] for index in chosen]
 
 
 def _lineup_signature(lineup: Any) -> tuple[str, ...]:
@@ -366,17 +457,29 @@ def _swap_respects_cap(
     old_sig: tuple[str, ...],
     new_sig: tuple[str, ...],
     cap: int | None,
+    caps: Mapping[str, int] | None = None,
 ) -> bool:
-    """Return True when replacing ``old_sig`` with ``new_sig`` stays at or under ``cap``."""
+    """Return True when replacing ``old_sig`` with ``new_sig`` stays under the caps.
 
-    if cap is None:
+    ``cap`` is the book default. ``caps`` replaces it for one player. A named
+    player at 0.10 must stay at 15 in a 150-lineup book even when the default
+    cap is 0.20.
+    """
+
+    if cap is None and not caps:
         return True
     delta: dict[str, int] = {}
     for name in old_sig:
         delta[name] = delta.get(name, 0) - 1
     for name in new_sig:
         delta[name] = delta.get(name, 0) + 1
-    return all(counts.get(name, 0) + change <= cap for name, change in delta.items())
+    for name, change in delta.items():
+        limit = caps.get(name, cap) if caps else cap
+        if limit is None:
+            continue
+        if counts.get(name, 0) + change > limit:
+            return False
+    return True
 
 
 def _apply_signature_delta(
@@ -416,8 +519,9 @@ def _try_append(
     cap: Any,
     *,
     final_count: int,
+    caps: Mapping[str, int] | None = None,
 ) -> bool:
-    if len(book) >= final_count or not _swap_respects_cap(counts, (), sig, cap):
+    if len(book) >= final_count or not _swap_respects_cap(counts, (), sig, cap, caps):
         return False
     book.append(lineup)
     book_sigs.append(sig)
@@ -435,12 +539,13 @@ def _try_swap(
     in_book: set[tuple[str, ...]],
     counts: Any,
     cap: Any,
+    caps: Mapping[str, int] | None = None,
 ) -> bool:
     for index in range(len(book) - 1, -1, -1):
         if key in book_sigs[index]:
             continue
         old_sig = book_sigs[index]
-        if not _swap_respects_cap(counts, old_sig, sig, cap):
+        if not _swap_respects_cap(counts, old_sig, sig, cap, caps):
             continue
         book[index] = lineup
         book_sigs[index] = sig
@@ -461,13 +566,22 @@ def _place_one(
     cap: Any,
     *,
     final_count: int,
+    caps: Mapping[str, int] | None = None,
 ) -> bool:
     for lineup, sig in pool:
         if sig in in_book or key not in sig:
             continue
         if _try_append(
-            lineup, sig, book, book_sigs, in_book, counts, cap, final_count=final_count
-        ) or _try_swap(lineup, sig, key, book, book_sigs, in_book, counts, cap):
+            lineup,
+            sig,
+            book,
+            book_sigs,
+            in_book,
+            counts,
+            cap,
+            final_count=final_count,
+            caps=caps,
+        ) or _try_swap(lineup, sig, key, book, book_sigs, in_book, counts, cap, caps):
             return True
     return False
 
@@ -483,6 +597,7 @@ def _place_named(
     cap: Any,
     *,
     final_count: int,
+    caps: Mapping[str, int] | None = None,
 ) -> bool:
     while sum(1 for sig in book_sigs if key in sig) < need:
         if not _place_one(
@@ -494,6 +609,7 @@ def _place_named(
             counts,
             cap,
             final_count=final_count,
+            caps=caps,
         ):
             return False
     return True
@@ -507,6 +623,7 @@ def enforce_named_min_counts(
     final_count: int,
     exposure: float,
     max_exposure: float | None,
+    exposure_overrides: Mapping[str, float] | None = None,
 ) -> list[Any]:
     """Keep each named player in at least ``exposure`` of the final book.
 
@@ -521,6 +638,10 @@ def enforce_named_min_counts(
     book_sigs = [_lineup_signature(lineup) for lineup in book]
     need = max(1, int(round(float(exposure) * final_count)))
     cap = _exposure_cap(max_exposure, final_count) if max_exposure is not None else None
+    caps = {
+        _exposure_name_key(name): _exposure_cap(value, final_count)
+        for name, value in (exposure_overrides or {}).items()
+    }
     in_book = set(book_sigs)
     pool = _candidate_pool(selected, candidates, in_book)
     counts = _exposure_counts(book)
@@ -539,6 +660,7 @@ def enforce_named_min_counts(
             counts,
             cap,
             final_count=final_count,
+            caps=caps,
         ):
             continue
         have = sum(1 for sig in book_sigs if key in sig)
@@ -852,18 +974,21 @@ def _request_lineups(
     count: int,
     max_exposure: float | None,
     allow_short: bool = False,
+    book_count: int | None = None,
 ) -> list[Any]:
     """Ask for extra lineups for the pair filter. Fall back to ``count``.
 
     A tight repeating cap or an exact-size pool can make the larger request
-    infeasible. The original count is the fallback.
+    infeasible. The original count is the fallback. ``book_count`` is the
+    written book. The search can be larger. The appearance cap stays on the book.
     """
 
+    book = count if book_count is None else book_count
     try:
         return _optimize_or_raise(
             optimizer,
             n=request_count,
-            max_exposure=_pydfs_exposure_for_book(max_exposure, count, request_count),
+            max_exposure=_pydfs_exposure_for_book(max_exposure, book, request_count),
             allow_short=allow_short,
         )
     except ValueError as exc:
@@ -876,7 +1001,7 @@ def _request_lineups(
     return _optimize_or_raise(
         optimizer,
         n=count,
-        max_exposure=_pydfs_exposure_for_book(max_exposure, count, count),
+        max_exposure=_pydfs_exposure_for_book(max_exposure, book, count),
         allow_short=allow_short,
     )
 
@@ -1165,6 +1290,32 @@ def apply_friday_trend_exposure(
     return forced
 
 
+def _scale_min_exposure_to_book(optimizer: Any, book_count: int, request_n: int) -> None:
+    """Point a minimum exposure at the written book, not the search size.
+
+    A 0.10 floor on a 500-lineup search asks for 50 uses. The book cap on the
+    same player can be 15. The search then has two rules that cannot both hold.
+    ``need / request_n`` keeps the 15 uses.
+    """
+
+    if request_n <= 0 or book_count <= 0 or request_n <= book_count:
+        return
+    scaled = 0
+    for player in _optimizer_pool(optimizer):
+        raw = getattr(player, "min_exposure", None)
+        if not raw:
+            continue
+        need = max(1, int(round(float(raw) * book_count)))
+        player.min_exposure = need / request_n
+        scaled += 1
+    if scaled:
+        print(
+            f"trend include scaled: {scaled} floors use the {book_count}-lineup book "
+            f"inside a {request_n}-lineup search",
+            file=sys.stderr,
+        )
+
+
 def _apply_fppg_overrides(optimizer: Any, overrides: Mapping[str, float] | None) -> None:
     """Replace loaded FPPG values. Keys are player id or full name."""
 
@@ -1318,7 +1469,7 @@ def _attach_projected_ownership(optimizer: Any, csv_file: Path) -> None:
             return
         id_column = lowered.get("id")
         for row in reader:
-            share = ownership_share(row.get(own_column))
+            share = ownership_percent_share(row.get(own_column))
             if share is None:
                 continue
             if id_column:
@@ -1482,6 +1633,7 @@ def merged_exposure_overrides(
     thin_wr_cap: float | None = DEFAULT_THIN_WR_EXPOSURE,
     position_caps: Mapping[str, float] | None = None,
     fragility_caps: Mapping[str, float] | None = None,
+    primary_starters: Iterable[str] | None = None,
 ) -> tuple[dict[str, float], dict[str, str]]:
     """Return ``({folded name: cap}, {folded name: reason})``.
 
@@ -1502,6 +1654,7 @@ def merged_exposure_overrides(
             config=exposure_config,
             spreads=spreads,
             role_flags=role_flags,
+            primary_starters=primary_starters,
         )
         merged.update(caps)
         for name, cap in hatch.items():
@@ -1576,6 +1729,7 @@ def _configure_solver(
     max_repeating_players: int | None,
     uniques: int | None,
     require_count: bool,
+    exposure_book_count: int | None = None,
     exposure_config: Mapping[str, Any] | None = None,
     team_spreads: Mapping[str, Any] | None = None,
     role_flags: Mapping[str, str] | None = None,
@@ -1619,13 +1773,21 @@ def _configure_solver(
         fragility_caps=fragility_caps,
     )
     request_count = count
+    book_count = count if exposure_book_count is None else int(exposure_book_count)
+    if book_count <= 0:
+        book_count = count
+    if book_count != count:
+        print(
+            f"exposure book: {book_count} lineups inside a {count}-lineup search",
+            file=sys.stderr,
+        )
     _apply_solver_exposure_hatch(
         optimizer,
         overrides,
-        book_count=count,
+        book_count=book_count,
         request_n=request_count,
     )
-    return request_count, max_exposure, overrides, reasons, pair_guard
+    return request_count, max_exposure, overrides, reasons, pair_guard, book_count
 
 
 def _enforce_pair_guard(lineups: list[Any], count: int, site_key: str) -> list[Any]:
@@ -1669,6 +1831,7 @@ def _request_and_validate(
     resolved_locks: list[Any],
     resolved_excludes: list[Any],
     gates: Mapping[str, Any] | None,
+    book_count: int | None = None,
 ) -> list[Any]:
     lineups = _request_lineups(
         optimizer,
@@ -1676,6 +1839,7 @@ def _request_and_validate(
         count=count,
         max_exposure=max_exposure or None,
         allow_short=not require_count,
+        book_count=book_count,
     )
     if not lineups:
         raise ValueError("optimizer returned 0 lineups; check CSV columns and salaries")
@@ -1723,6 +1887,7 @@ def generate_lineups(
     min_skill_pool: int | None = None,
     open_qb_teams: Iterable[str] | None = None,
     require_count: bool = True,
+    exposure_book_count: int | None = None,
     friday_trend_keys: Iterable[str] | None = None,
     gates: Mapping[str, Any] | None = None,
     fppg_overrides: Mapping[str, float] | None = None,
@@ -1771,12 +1936,29 @@ def generate_lineups(
         stacks=stacks,
         friday_trend_keys=friday_trend_keys,
     )
+    primary_allowed: dict[str, set[str]] | None = None
+    primary_required = 1
+    qb_stack_required = _qb_stack_partner_count(stacks)
+    if qb_stack_required > 0:
+        primary_allowed, _banned, _details = derive_primary_pass_catchers(
+            load_stack_rows(str(csv_file))
+        )
+        primary_required = qb_stack_required
+        install_primary_stack_rule(
+            optimizer,
+            primary_allowed,
+            required=primary_required,
+        )
+    book_count = count if exposure_book_count is None else int(exposure_book_count)
+    if book_count <= 0:
+        book_count = count
+    _scale_min_exposure_to_book(optimizer, book_count, count)
 
     if role_flags is None:
         role_flags = role_flags_from_csv(csv_file)
     _attach_projected_ownership(optimizer, csv_file)
 
-    request_count, max_exposure, overrides, reasons, pair_guard = _configure_solver(
+    request_count, max_exposure, overrides, reasons, pair_guard, book_count = _configure_solver(
         optimizer,
         site_key,
         gates,
@@ -1786,6 +1968,7 @@ def generate_lineups(
         max_repeating_players=max_repeating_players,
         uniques=uniques,
         require_count=require_count,
+        exposure_book_count=book_count,
         exposure_config=exposure_config,
         team_spreads=team_spreads,
         role_flags=role_flags,
@@ -1801,7 +1984,7 @@ def generate_lineups(
         _optimizer_pool(optimizer),
     )
 
-    return _request_and_validate(
+    lineups = _request_and_validate(
         optimizer,
         csv_file,
         site_key,
@@ -1816,7 +1999,29 @@ def generate_lineups(
         resolved_locks=resolved_locks,
         resolved_excludes=resolved_excludes,
         gates=gates,
+        book_count=book_count,
     )
+    if primary_allowed is not None:
+        lineups = filter_lineups_primary_stack(
+            lineups,
+            primary_allowed,
+            required=primary_required,
+        )
+        if require_count and len(lineups) < count:
+            raise ValueError(
+                f"primary stack filter kept {len(lineups)} lineups; requested {count}"
+            )
+    return lineups
+
+
+def _qb_stack_partner_count(stacks: list[str] | None) -> int:
+    """Return the highest QB stack partner count, or 0 when none is requested."""
+
+    required = 0
+    for spec in parse_stack_rules(stacks):
+        if spec.kind == "qb_stack":
+            required = max(required, max(1, (spec.size or 2) - 1))
+    return required
 
 
 def lineup_to_row(lineup: Any, site: str = "fanduel") -> list[str]:

@@ -516,7 +516,15 @@ def _recap_maps(
 
     from ceminidfs.data.availability import is_questionable_status
     from ceminidfs.export.build_gates import name_key
-    from ceminidfs.export.exposure_tiers import exposure_cap_map, exposure_tier_config
+    from ceminidfs.export.exposure_tiers import (
+        exposure_cap_map,
+        exposure_tier_config,
+        fragility_caps_for_players,
+        fragility_settings,
+        override_caps,
+        position_caps_from_config,
+        tighten_exposure_map,
+    )
     from ceminidfs.export.optimize import role_flags_from_csv
 
     flags_by_name = role_flags_from_csv(input_path)
@@ -529,6 +537,23 @@ def _recap_maps(
             spreads=config.get("team_spreads") or {},
             role_flags=flags_by_name,
         )
+        fragility = fragility_settings(config)
+        fragility_caps = fragility_caps_for_players(
+            gate.players,
+            config,
+            unproven_teams=_team_list(fragility.get("unproven_qb_teams")),
+            weather_teams=_team_list(fragility.get("severe_weather_teams")),
+        )
+        tighten_exposure_map(
+            caps,
+            reasons,
+            gate.players,
+            position_caps=position_caps_from_config(config),
+            fragility_caps=fragility_caps,
+        )
+        for key, cap in override_caps(config).items():
+            caps[key] = float(cap)
+            reasons[key] = "override"
     id_caps: dict[str, str] = {}
     id_flags: dict[str, str] = {}
     tier_rows: list[dict[str, str]] = []

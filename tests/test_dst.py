@@ -103,6 +103,65 @@ def test_apply_dst_projections_marks_model_source():
     assert float(projected[0]["fd_projection"]) > 0
 
 
+def test_apply_dst_projections_uses_vegas_backup_and_rain_when_the_row_is_blank():
+    vegas = pd.DataFrame(
+        [
+            {
+                "home_team": "GB",
+                "away_team": "MIA",
+                "home_implied_total": 28.5,
+                "away_implied_total": 15.0,
+                "backup_qb_team": "MIA",
+                "wind_mph": 8.0,
+                "gust_mph": 17.0,
+                "rain": "1",
+            }
+        ]
+    )
+    row = {
+        "team": "GB",
+        "fd_position": "DEF",
+        "opp": "MIA",
+        "fd_projection": "",
+        "dk_projection": "",
+    }
+    plain = {
+        "home_team": "GB",
+        "away_team": "MIA",
+        "home_implied_total": 28.5,
+        "away_implied_total": 15.0,
+    }
+    boosted = apply_dst_projections([row], vegas)[0]
+    base = apply_dst_projections([dict(row)], pd.DataFrame([plain]))[0]
+
+    assert float(boosted["fd_projection"]) > float(base["fd_projection"])
+
+
+def test_apply_dst_projections_folds_lar_opponent_to_the_vegas_team():
+    vegas = pd.DataFrame(
+        [
+            {
+                "home_team": "LA",
+                "away_team": "DAL",
+                "home_implied_total": 27.5,
+                "away_implied_total": 24.0,
+            }
+        ]
+    )
+    row = {
+        "team": "DAL",
+        "fd_position": "D",
+        "opp": "LAR",
+        "fd_projection": "",
+        "dk_projection": "",
+    }
+
+    projected = apply_dst_projections([row], vegas)[0]
+
+    assert projected["projection_source"] == "dst_model"
+    assert float(projected["fd_projection"]) > 0
+
+
 def test_expected_dst_points_allowed_is_monotone_decreasing():
     implied = [float(value) for value in range(0, 45)]
     values = [expected_dst_points_allowed(value) for value in implied]

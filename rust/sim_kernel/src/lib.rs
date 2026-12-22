@@ -13,7 +13,10 @@ pub fn quantile_linear(values: &[f64], q: f64) -> f64 {
     quantile_linear_in_place(&mut owned, q)
 }
 
-/// Same quantile as [`quantile_linear`], on a buffer this function may reorder.
+/// Same quantile as [`quantile_linear`], on a buffer this function sorts.
+///
+/// A full sort keeps parity easy to reason about: the result is the same
+/// order statistics numpy reads after its own partition.
 pub fn quantile_linear_in_place(values: &mut [f64], q: f64) -> f64 {
     if values.is_empty() || !q.is_finite() || !(0.0..=1.0).contains(&q) {
         return f64::NAN;
@@ -21,19 +24,13 @@ pub fn quantile_linear_in_place(values: &mut [f64], q: f64) -> f64 {
     if values.iter().any(|value| value.is_nan()) {
         return f64::NAN;
     }
+    values.sort_unstable_by(f64::total_cmp);
     let n = values.len();
     let h = q * ((n as f64) - 1.0);
     let lo = (h.floor() as usize).min(n - 1);
     let hi = (h.ceil() as usize).min(n - 1);
-    values.select_nth_unstable_by(lo, f64::total_cmp);
-    // Save `low` first. The second select reorders every index below `hi`.
     let low = values[lo];
-    let high = if hi == lo {
-        low
-    } else {
-        values.select_nth_unstable_by(hi, f64::total_cmp);
-        values[hi]
-    };
+    let high = values[hi];
     let gamma = h - (lo as f64);
     low + (high - low) * gamma
 }

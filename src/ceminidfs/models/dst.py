@@ -28,6 +28,13 @@ import pandas as pd
 from ceminidfs.models.scoring import fd_dst_points_allowed
 
 LEAGUE_SACKS_PER_GAME = 2.4
+
+# Vegas rows use the join token. A FanDuel salary row can say LAR, JAC, or WSH.
+_VEGAS_TEAM_ALIASES = {
+    "LAR": "LA",
+    "JAC": "JAX",
+    "WSH": "WAS",
+}
 LEAGUE_INTERCEPTIONS_PER_GAME = 0.85
 LEAGUE_FUMBLE_RECOVERIES = 0.55
 LEAGUE_DEF_TD = 0.12
@@ -41,6 +48,15 @@ DST_POINTS_ALLOWED_SD = 10.0
 # Projection inputs only. FanDuel points-allowed tiers stay in scoring.py.
 BACKUP_QB_TOTAL_SHAVE = 3.0
 BACKUP_QB_EVENT_MULT = 1.18
+# A big underdog defense faces a strong offense that scores more and risks
+# less. Week 15 Miami (+13.5 at GB, GB implied 28.5) projected 5.53 and took
+# 10% of the book, then scored 1.00. The penalty scales past both thresholds.
+UNDERDOG_SPREAD_THRESHOLD = 7.0
+UNDERDOG_SPREAD_SLOPE = 0.30
+UNDERDOG_ITT_THRESHOLD = 26.0
+UNDERDOG_ITT_SLOPE = 0.30
+UNDERDOG_BASE_PENALTY = 0.75
+UNDERDOG_EVENT_MULT = 0.90
 WIND_START_MPH = 20.0
 GUST_START_MPH = 30.0
 WIND_TOTAL_SHAVE = 1.5
@@ -106,6 +122,7 @@ def project_dst_fantasy_points(
     wind_mph: float | None = None,
     gust_mph: float | None = None,
     rain: bool = False,
+    team_spread: float | None = None,
 ) -> tuple[float, float]:
     """Project FanDuel/DraftKings DST points from opponent scoring and event priors.
 
@@ -117,11 +134,29 @@ def project_dst_fantasy_points(
     ``opponent_backup_qb``, ``wind_mph``, ``gust_mph``, and ``rain`` adjust the
     implied total and the event term. They do not change FanDuel scoring
     weights. Omit them to keep the prior number.
+
+    ``team_spread`` follows the betting convention: a positive number means the
+    defense's team is the underdog. A spread at or above +7.0 or an opponent
+    implied total at or above 26.0 applies a negative floor/median adjustment.
     """
 
     del team, opponent
-    implied = max(0.0, float(opponent_implied_total))
+    raw_implied = max(0.0, float(opponent_implied_total))
+    implied = raw_implied
     event_mult = 1.0
+    underdog_penalty = 0.0
+    underdog = False
+    if team_spread is not None:
+        spread = float(team_spread)
+        if spread >= UNDERDOG_SPREAD_THRESHOLD:
+            underdog = True
+            underdog_penalty += UNDERDOG_SPREAD_SLOPE * (spread - UNDERDOG_SPREAD_THRESHOLD)
+    if raw_implied >= UNDERDOG_ITT_THRESHOLD:
+        underdog = True
+        underdog_penalty += UNDERDOG_ITT_SLOPE * (raw_implied - UNDERDOG_ITT_THRESHOLD)
+    if underdog:
+        underdog_penalty += UNDERDOG_BASE_PENALTY
+        event_mult *= UNDERDOG_EVENT_MULT
     if opponent_backup_qb:
         implied = max(0.0, implied - BACKUP_QB_TOTAL_SHAVE)
         event_mult *= BACKUP_QB_EVENT_MULT
@@ -151,7 +186,7 @@ def project_dst_fantasy_points(
     event_points *= 0.95 + (0.1 * pass_rate)
     event_points *= event_mult
 
-    fd = pa_points + event_points
+    fd = pa_points + event_points - underdog_penalty
     dk = fd  # event + PA tiers align closely enough for v1
     return max(0.0, fd), max(0.0, dk)
 
@@ -174,6 +209,29 @@ def implied_total_for_team(vegas: pd.DataFrame, team: str) -> float | None:
     return None
 
 
+def team_spread_for(vegas: pd.DataFrame, team: str) -> float | None:
+    """Return a team's spread from a vegas frame. Positive means underdog."""
+
+    if vegas.empty:
+        return None
+    token = str(team or "").strip().upper()
+    for _, row in vegas.iterrows():
+        home = str(row.get("home_team", "") or "").strip().upper()
+        away = str(row.get("away_team", "") or "").strip().upper()
+        spread = row.get("spread")
+        if spread is None or spread == "":
+            spread = row.get("spread_line")
+        try:
+            value = float(spread)
+        except (TypeError, ValueError):
+            continue
+        if token == home:
+            return value
+        if token == away:
+            return -value
+    return None
+
+
 def opponent_for_team(vegas: pd.DataFrame, team: str) -> str:
     team = str(team).strip().upper()
     for _, row in vegas.iterrows():
@@ -184,6 +242,32 @@ def opponent_for_team(vegas: pd.DataFrame, team: str) -> str:
         if team == away:
             return home
     return ""
+
+
+def _environment_for_dst_row(
+    row: Mapping[str, Any],
+    vegas: pd.DataFrame,
+    team: str,
+    opponent: str,
+) -> tuple[bool, float | None, float | None, bool]:
+    """Return backup-QB and weather flags for one defense.
+
+    A value on the player row wins. A blank cell uses the vegas game row.
+    """
+
+    backup, wind, gust, rain = _row_environment(row)
+    vegas_backup, vegas_wind, vegas_gust, vegas_rain = _vegas_environment(
+        vegas, team, opponent
+    )
+    if "opponent_backup_qb" not in row:
+        backup = vegas_backup
+    if "wind_mph" not in row:
+        wind = vegas_wind
+    if "gust_mph" not in row:
+        gust = vegas_gust
+    if "rain" not in row:
+        rain = vegas_rain
+    return backup, wind, gust, rain
 
 
 def apply_dst_projections(
@@ -205,17 +289,16 @@ def apply_dst_projections(
             output.append(mapped)
             continue
 
-        team = str(mapped.get("team") or "").strip().upper()
-        opponent = str(
-            mapped.get("opp") or mapped.get("opponent") or opponent_for_team(vegas, team)
-        )
+        team = _vegas_team(mapped.get("team") or "")
+        raw_opponent = str(mapped.get("opp") or mapped.get("opponent") or "").strip()
+        opponent = _vegas_team(raw_opponent) if raw_opponent else opponent_for_team(vegas, team)
         implied = implied_total_for_team(vegas, opponent) if opponent else None
         if implied is None:
             mapped["projection_source"] = mapped.get("projection_source") or "dst_fppg_fallback"
             output.append(mapped)
             continue
 
-        environment = _row_environment(mapped)
+        environment = _environment_for_dst_row(mapped, vegas, team, opponent)
         fd, dk = project_dst_fantasy_points(
             team=team,
             opponent=opponent,
@@ -224,6 +307,7 @@ def apply_dst_projections(
             wind_mph=environment[1],
             gust_mph=environment[2],
             rain=environment[3],
+            team_spread=team_spread_for(vegas, team),
         )
         mapped["fd_projection"] = fd
         mapped["dk_projection"] = dk
@@ -233,6 +317,17 @@ def apply_dst_projections(
         output.append(mapped)
 
     return output
+
+
+def _vegas_team(team: Any) -> str:
+    """Return the vegas join token for one club.
+
+    This map folds a FanDuel token into the vegas token. It does not fold
+    the vegas token back into a FanDuel export token.
+    """
+
+    token = str(team or "").strip().upper()
+    return _VEGAS_TEAM_ALIASES.get(token, token)
 
 
 def _truthy(value: Any) -> bool:

@@ -111,6 +111,28 @@ def test_enforce_uses_an_earlier_lineup_when_the_cap_blocks_the_last_one():
     assert sum(1 for lineup in book if "Gibbs" in lineup) == 2
 
 
+def test_enforce_keeps_a_tighter_named_cap(capsys):
+    selected = [
+        ["B", "A"],
+        ["B", "C"],
+        ["B", "D"],
+    ]
+    candidates = [["Chase", "B"]]
+
+    book = enforce_named_min_counts(
+        selected,
+        candidates,
+        ["Chase"],
+        final_count=3,
+        exposure=0.34,
+        max_exposure=1.0,
+        exposure_overrides={"B": 2 / 3},
+    )
+
+    assert book == selected
+    assert "Chase is in 0 of 3 lineups" in capsys.readouterr().err
+
+
 def test_enforce_logs_a_shortfall_and_keeps_the_book(capsys):
     selected = [["Purdy", "Gibbs"], ["Cousins", "Taylor"]]
 

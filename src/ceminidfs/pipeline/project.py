@@ -56,6 +56,7 @@ def project_week(
             vegas, _, _ = load_week_artifacts(season, week)
             rows = apply_dst_projections(rows, vegas, config=cfg)
             rows = _fill_dst_salary_fppg(rows)
+            rows = _apply_vegas_anchor_rows(rows, cfg)
             _write_projection_base(stats_df, cfg)
             if mode == "auto" and allow_fppg_fallback and not any(
                 row.get("fd_projection") or row.get("dk_projection") for row in rows
@@ -88,6 +89,34 @@ def project_week(
 
     write_canonical_csv(rows, output_path)
     return output_path
+
+
+def _apply_vegas_anchor_rows(
+    rows: list[dict[str, Any]],
+    cfg: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Apply the Vegas prop anchor when the config enables it with a props path."""
+
+    block = cfg.get("vegas_anchor")
+    if not isinstance(block, Mapping):
+        return rows
+    if not block.get("enabled") and not block.get("props_path"):
+        return rows
+    if not block.get("props_path"):
+        print(
+            "vegas_anchor: enabled but props_path is empty; keeping DIY projections",
+            file=sys.stderr,
+        )
+        return rows
+    from ceminidfs.projections.vegas_anchor import apply_vegas_anchor
+
+    anchored = apply_vegas_anchor(rows, {"vegas_anchor": block})
+    print(
+        f"vegas_anchor: {sum(1 for row in anchored if row.get('has_prop_line'))} players "
+        "with a volume prop line",
+        file=sys.stderr,
+    )
+    return anchored
 
 
 def _dispatch_premium_mode(
@@ -242,6 +271,28 @@ def _add_ownership_to_rows(
     calibration_path = (
         ownership_cfg.get("calibration_path") if isinstance(ownership_cfg, Mapping) else None
     )
+    if calibration_path:
+        from pathlib import Path as _Path
+        import json as _json
+
+        cal_path = _Path(str(calibration_path))
+        if cal_path.is_file():
+            payload = _json.loads(cal_path.read_text(encoding="utf-8"))
+            if payload.get("model_type") == "vegas_softmax_ownership":
+                from ceminidfs.models.ownership_calibrated import (
+                    apply_calibrated_ownership,
+                    load_calibrated_ownership,
+                )
+
+                model = load_calibrated_ownership(cal_path)
+                environment = None
+                if isinstance(ownership_cfg, Mapping):
+                    environment = ownership_cfg.get("environment_path")
+                if environment is None:
+                    anchor_cfg = config.get("vegas_anchor")
+                    if isinstance(anchor_cfg, Mapping):
+                        environment = anchor_cfg.get("environment_path")
+                return apply_calibrated_ownership(rows, model, environment=environment)
     calibration = load_ownership_calibration(calibration_path) if calibration_path else None
     return project_ownership_calibrated(rows, calibration=calibration, site=site)
 

@@ -42,6 +42,32 @@ from ceminidfs.models.role_cliff import (
 from ceminidfs.models.usage import build_week_usage, history_week_cutoff, player_game_stats_from_pbp
 from ceminidfs.models.volume import build_week_volume
 
+_TEAM_COLUMNS = (
+    "team",
+    "home_team",
+    "away_team",
+    "posteam",
+    "defteam",
+    "td_team",
+    "timeout_team",
+    "home_team_abbr",
+    "away_team_abbr",
+)
+
+
+def _canonicalize_team_columns(frame: pd.DataFrame | None) -> pd.DataFrame | None:
+    """Fold LA/JAC/WSH tokens to the stadium key (LAR/JAX/WAS) in place on a copy."""
+
+    if frame is None or getattr(frame, "empty", True):
+        return frame
+    result = frame.copy()
+    for column in _TEAM_COLUMNS:
+        if column in result.columns:
+            result[column] = result[column].map(
+                lambda value: normalize_team_abbr(value) if isinstance(value, str) else value
+            )
+    return result
+
 
 def load_week_artifacts(
     season: int,
@@ -69,7 +95,7 @@ def salary_rows_to_roster(rows: list[dict]) -> pd.DataFrame:
             {
                 "player_id": str(player_id or ""),
                 "player_name": str(row.get("player_name") or row.get("name") or ""),
-                "team": str(row.get("team") or ""),
+                "team": normalize_team_abbr(str(row.get("team") or "")),
                 "position": str(position or "").upper(),
                 "injury_status": str(row.get("injury_status") or row.get("Injury Indicator") or ""),
                 "salary": _row_salary(row),
@@ -156,7 +182,10 @@ def build_diy_projections_from_frames(
     """Build scored projections from in-memory weekly frames (backtest-safe)."""
 
     coherence_settings = CoherenceRiskSettings.from_config(config)
-    historical_pbp = _historical_pbp(pbp, season, week)
+    historical_pbp = _canonicalize_team_columns(_historical_pbp(pbp, season, week))
+    vegas = _canonicalize_team_columns(vegas)
+    weather = _canonicalize_team_columns(weather)
+    roster = _canonicalize_team_columns(roster)
     if vegas.empty or historical_pbp.empty:
         raise ValueError(f"Missing vegas or historical PBP for {season} week {week}")
 

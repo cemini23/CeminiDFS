@@ -9,6 +9,26 @@ rolling_windows:
   - 5
   - 8
 projection_mode: diy
+# Market-anchored projections. Set props_path (Odds API JSON or tidy CSV) and
+# environment_path (spreads + implied team totals). Blending keeps 0.80 weight
+# on the Vegas baseline and clamps the DIY adjustment to +/- 15% of that base.
+vegas_anchor:
+  enabled: false
+  props_path: null
+  environment_path: null
+  blend_vegas_weight: 0.80
+  diy_adjustment_cap: 0.15
+  no_prop_ceiling_factor: 0.50
+  no_prop_depth_discount: 0.80
+  stat_sigma:
+    pass_yds: 62.0
+    rush_yds: 22.0
+    rec_yds: 24.0
+    receptions: 1.8
+  # Explicit late-scratch redistribution: a replacement starter may exceed the
+  # no-prop depth ceiling only when every listed teammate is OUT.
+  # Example: - player: Sean Tucker / triggered_by_out: [Bucky Irving]
+  late_scratch_redistribution: []
 simulate:
   enabled: false
   method: team_shock
@@ -86,24 +106,38 @@ exposure_tiers:
     spread_threshold: 10.0
     cap: 0.10
   role_cliff_cap: 0.10
-  player_overrides: {}
+  # Week 15 Sunday 2026-12-20. These six have a stale FanDuel Q tag and no
+  # game status on the Friday report. The cap clears that Q throttle.
+  # Josh Jacobs stays at the Lambeau weather cap. Bhayshul Tuten stays at
+  # the JAC unproven-team cap. The other four use their salary tier.
+  player_overrides:
+    Joe Burrow: 0.35
+    Brock Bowers: 0.20
+    Kyle Pitts Sr.: 0.12
+    Josh Jacobs: 0.12
+    Bhayshul Tuten: 0.10
+    Jake Ferguson: 0.08
+  # A confirmed RB1/WR1/TE1 skips the blind value-tier cap. Other guards
+  # (bad game script, role cliff, fragility, low ownership) still apply.
+  value_tier_exempt_starters: true
   # A player under 5% projected ownership takes this cap. A player_overrides
   # entry bypasses it. A missing ownership value keeps the salary tier.
-  # 0.10 is 14 lineups in a 149-lineup book. Set 0.08 for a tighter dart cap.
+  # 0.10 is 15 lineups in a 150-lineup book. Set 0.08 for a tighter dart cap.
   max_exposure_low_own_cap: 0.10
-  # DST is not a salary tier. 0.12 is 17 lineups in a 149-lineup book.
+  # DST is not a salary tier. 0.12 is 18 lineups in a 150-lineup book.
   position_caps:
     DST: 0.12
-  # A cap applies only when its signal is present. Leave the team lists empty.
-  # Set unproven_qb_teams before lock when a backup starts. Do not hard-code
-  # a club. Week 15 starters change.
+  # A cap applies only when its signal is present.
+  # Week 15: JAC Ewers, ARI Slovis, PIT Rudolph, MIA Willis or McCord.
+  # Lambeau is cold with rain and snow likely. BAL/PIT gusts stayed under 25.
   fragility:
     backup_qb_cap: 0.10
+    unproven_qb_cap: 0.03
     questionable_cap: 0.12
     questionable_dnp_cap: 0.08
     severe_weather_cap: 0.12
-    unproven_qb_teams: []
-    severe_weather_teams: []
+    unproven_qb_teams: [JAC, ARI, PIT, MIA]
+    severe_weather_teams: [MIA, GB]
 # A slate team under this share is a review warning. The report does not add a player.
 thin_team_exposure_floor: 0.10
 # Thin-role and non-starter WR exposure. Questionable players stay in the pool.

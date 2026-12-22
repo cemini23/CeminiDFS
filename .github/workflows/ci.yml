@@ -25,6 +25,9 @@ jobs:
       - name: Install package
         run: pip install -e ".[dev,data,optimize,bbm]"
 
+      - name: Build Rust scoring kernel
+        run: bash scripts/build_sim_kernel.sh
+
       - name: Run tests
         run: pytest -q
 

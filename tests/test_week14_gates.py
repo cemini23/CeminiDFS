@@ -186,7 +186,7 @@ def test_expected_entries_fails_when_the_book_is_short(tmp_path: Path) -> None:
     )
     lineups = bundle / "_src_lineups.csv"
     lineups.write_text(
-        "QB\n" + "\n".join(f"137707-1:Andy Dalton" for _ in range(149)) + "\n",
+        "QB\n" + "\n".join("137707-1:Andy Dalton" for _ in range(149)) + "\n",
         encoding="utf-8",
     )
 

@@ -8,14 +8,22 @@ import pandas as pd
 
 ROLE_CORRELATION_PRIORS: dict[tuple[str, str], float] = {
     ("QB", "WR1"): 0.45,
+    ("QB", "WR2"): 0.32,
+    ("QB", "WR3"): 0.20,
     ("QB", "TE1"): 0.28,
     ("QB", "RB1"): 0.10,
+    ("QB", "RB2"): 0.05,
     ("QB", "OPP_QB"): 0.20,
     ("QB", "OPP_DEF"): -0.35,
+    ("QB", "OPP_PASS"): 0.18,
+    ("PASS", "OPP_QB"): 0.18,
+    ("PASS", "OPP_PASS"): 0.10,
+    ("SKILL", "OPP_SKILL"): 0.08,
     ("SKILL", "SKILL"): 0.15,
 }
 
 SKILL_ROLES = {"RB1", "RB2", "WR1", "WR2", "WR3", "TE1"}
+PASS_ROLES = {"WR1", "WR2", "WR3", "TE1"}
 
 
 def assign_player_roles(df: pd.DataFrame) -> pd.DataFrame:
@@ -108,7 +116,8 @@ def nearest_psd(matrix: np.ndarray, eigenvalue_floor: float = 1e-8) -> np.ndarra
     symmetric = (array + array.T) / 2.0
     eigenvalues, eigenvectors = np.linalg.eigh(symmetric)
     floored = np.maximum(eigenvalues, eigenvalue_floor)
-    psd = (eigenvectors * floored) @ eigenvectors.T
+    weighted = eigenvectors * floored
+    psd = np.einsum("ij,kj->ik", weighted, eigenvectors)
     return (psd + psd.T) / 2.0
 
 
@@ -139,6 +148,14 @@ def _pair_correlation(
             return ROLE_CORRELATION_PRIORS[("QB", "OPP_DEF")]
         if role_a == "QB" and role_b == "QB":
             return ROLE_CORRELATION_PRIORS[("QB", "OPP_QB")]
+        if role_a == "QB" and role_b in PASS_ROLES:
+            return ROLE_CORRELATION_PRIORS[("QB", "OPP_PASS")]
+        if role_b == "QB" and role_a in PASS_ROLES:
+            return ROLE_CORRELATION_PRIORS[("PASS", "OPP_QB")]
+        if role_a in PASS_ROLES and role_b in PASS_ROLES:
+            return ROLE_CORRELATION_PRIORS[("PASS", "OPP_PASS")]
+        if role_a in SKILL_ROLES and role_b in SKILL_ROLES:
+            return ROLE_CORRELATION_PRIORS[("SKILL", "OPP_SKILL")]
 
     return 0.0
 

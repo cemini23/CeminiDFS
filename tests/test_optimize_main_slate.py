@@ -141,6 +141,73 @@ def test_player_exposure_cap_refuses_a_short_book(tmp_path: Path):
     assert not out_csv.with_name("lineups_fanduel_upload.csv").exists()
 
 
+def test_top_up_names_stop_at_the_player_cap():
+    from ceminidfs.export.sim_rerank import _names_at_cap, _without_saturated_cores
+
+    blocked = _names_at_cap(
+        [["A", "B"], ["A", "C"]],
+        10,
+        0.5,
+        {"A": 0.2},
+    )
+    assert blocked == ["A"]
+
+    kept = _without_saturated_cores(
+        [["A", "B", "C", "D", "E"]],
+        [["A", "B", "C", "D", "E", "F"], ["G", "H", "I", "J", "K", "L"]],
+        1,
+    )
+    assert kept == [["G", "H", "I", "J", "K", "L"]]
+
+
+def test_exposure_fill_keeps_two_lineups_the_greedy_pass_blocks():
+    from ceminidfs.export.optimize import select_with_exposure_caps
+
+    lineups = [["A", "B"], ["A"], ["B"]]
+
+    selected = select_with_exposure_caps(lineups, 2, max_exposure=0.5)
+
+    assert selected == [["A"], ["B"]]
+
+
+def test_search_exposure_stays_on_the_written_book():
+    """A 500-lineup search for a 150-lineup book stops a 0.10 player at 15 uses."""
+
+    from ceminidfs.export.optimize import (
+        _apply_solver_exposure_hatch,
+        _scale_min_exposure_to_book,
+    )
+
+    class Player:
+        def __init__(self, name: str, min_exposure: float | None = None):
+            self.full_name = name
+            self.min_exposure = min_exposure
+            self.max_exposure = None
+
+    class Optimizer:
+        def __init__(self, players: list[Player]):
+            self.player_pool = type("Pool", (), {"all_players": players})()
+
+    capped = Player("Dak Prescott")
+    forced = Player("Joe Burrow", min_exposure=0.10)
+    optimizer = Optimizer([capped, forced])
+
+    _apply_solver_exposure_hatch(
+        optimizer,
+        {"dak prescott": 0.10},
+        book_count=150,
+        request_n=500,
+    )
+    _scale_min_exposure_to_book(optimizer, 150, 500)
+
+    assert capped.max_exposure == 15 / 500
+    assert forced.min_exposure == 15 / 500
+    # Same book and search size does not change the floor.
+    forced.min_exposure = 0.10
+    _scale_min_exposure_to_book(optimizer, 150, 150)
+    assert forced.min_exposure == 0.10
+
+
 def test_pydfs_exposure_stops_at_the_book_cap():
     """0.35 of 25 is 8 uses. pydfs must block the 9th use."""
 

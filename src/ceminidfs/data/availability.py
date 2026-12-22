@@ -1508,6 +1508,12 @@ def overlay_diy_projections(gate: PrelockGate, optimizer_csv: str | Path) -> int
             player.proj_fd_pts = diy
             player.projection_source = "diy"
             updated += 1
+    # A salary FPPG cell is not a DIY projection. Clear it so the recap file
+    # cannot publish FanDuel season FPPG under a scored row.
+    for player in gate.players:
+        if player.projection_source != "diy":
+            player.proj_fd_pts = ""
+            player.projection_source = ""
     return updated
 
 

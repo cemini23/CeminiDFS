@@ -23,6 +23,7 @@ PASS_THROUGH_FIELDS = [
     "p15",
     "p85",
     "role_flags",
+    "fd_projection",
 ]
 
 NAME_KEYS = ("name", "player", "player name", "nickname", "full name", "player_key")

@@ -69,6 +69,7 @@ class ExposureTierConfig:
     bad_game_script_cap: float
     role_cliff_cap: float
     player_overrides: Mapping[str, float] = field(default_factory=dict)
+    value_tier_exempt_starters: bool = True
 
 
 def exposure_tier_config(config: Mapping[str, Any] | None) -> ExposureTierConfig | None:
@@ -104,6 +105,7 @@ def exposure_tier_config(config: Mapping[str, Any] | None) -> ExposureTierConfig
         bad_game_script_cap=float(script.get("cap", DEFAULT_BAD_GAME_SCRIPT_CAP)),
         role_cliff_cap=float(block.get("role_cliff_cap", DEFAULT_ROLE_CLIFF_CAP)),
         player_overrides=_player_overrides(block.get("player_overrides")),
+        value_tier_exempt_starters=bool(block.get("value_tier_exempt_starters", True)),
     )
 
 
@@ -178,12 +180,16 @@ def exposure_cap_for_player(
     role_flags: Any = "",
     explicit: Mapping[str, Any] | float | None = None,
     name: Any = "",
+    primary_starter: bool = False,
 ) -> float | None:
     """Return the lowest applicable cap for one player.
 
     ``explicit`` is a per-player override. Pass a mapping keyed by player name,
     or pass the resolved cap number. ``name`` selects the entry in the mapping.
     ``explicit`` wins over every other cap, and it may raise the cap.
+
+    ``primary_starter`` marks a confirmed RB1/WR1/TE1. The blind value-tier cap
+    does not throttle that player; other guards still apply.
     """
 
     override = _explicit_cap(explicit, name)
@@ -195,10 +201,64 @@ def exposure_cap_for_player(
         return cfg.role_cliff_cap
     script = bad_game_script_cap(position, team, spreads, cfg)
     tier = tier_cap(position, salary, cfg)
+    if (
+        primary_starter
+        and cfg.value_tier_exempt_starters
+        and tier is not None
+        and tier == cfg.value_cap
+        and _position_token(position) in {"RB", "WR", "TE"}
+    ):
+        tier = None
     candidates = [cap for cap in (script, tier) if cap is not None]
     if not candidates:
         return None
     return min(candidates)
+
+
+def primary_starter_keys(players: Iterable[Any]) -> set[str]:
+    """Return folded names for each team's RB1, WR1, and TE1.
+
+    A row that already carries ``is_primary_starter`` uses that flag. Otherwise
+    the highest-paid active player at each team and position is the starter.
+    The optimizer pool has already removed OUT players, so a replacement runner
+    such as Sean Tucker after Bucky Irving is OUT becomes the team's RB1.
+    """
+
+    pool = list(players)
+    explicit: set[str] = set()
+    has_explicit = False
+    for player in pool:
+        if isinstance(player, Mapping):
+            value = player.get("is_primary_starter")
+        else:
+            value = getattr(player, "is_primary_starter", None)
+        if value is not None:
+            has_explicit = True
+            if str(value).strip().casefold() in {"1", "true", "yes", "y"} or value is True:
+                name = _player_name(player)
+                if name:
+                    explicit.add(name_key(name))
+    if has_explicit:
+        return explicit
+
+    best: dict[tuple[str, str], tuple[float, str]] = {}
+    for player in pool:
+        position = _position_token(_player_position(player))
+        if position not in {"RB", "WR", "TE"}:
+            continue
+        if _is_hard_excluded(player):
+            continue
+        name = _player_name(player)
+        key = name_key(name)
+        if not key:
+            continue
+        salary = _salary_value(_player_salary(player)) or 0.0
+        team = _team_token(_player_team(player))
+        group = (team, position)
+        current = best.get(group)
+        if current is None or salary > current[0]:
+            best[group] = (salary, key)
+    return {key for _, key in best.values()}
 
 
 def exposure_cap_map(
@@ -207,6 +267,7 @@ def exposure_cap_map(
     config: Mapping[str, Any] | None,
     spreads: Mapping[str, Any] | None = None,
     role_flags: Mapping[str, str] | None = None,
+    primary_starters: Iterable[str] | None = None,
 ) -> tuple[dict[str, float], dict[str, str]]:
     """Return ``({name: cap}, {name: reason})`` for the tier and guard caps.
 
@@ -217,10 +278,17 @@ def exposure_cap_map(
     cfg = exposure_tier_config(config)
     if cfg is None:
         return {}, {}
+    pool = list(players)
+    if primary_starters is not None:
+        starter_keys = {name_key(name) for name in primary_starters if str(name).strip()}
+    elif cfg.value_tier_exempt_starters:
+        starter_keys = primary_starter_keys(pool)
+    else:
+        starter_keys = set()
     flags = role_flags or {}
     caps: dict[str, float] = {}
     reasons: dict[str, str] = {}
-    for player in players:
+    for player in pool:
         name = _player_name(player)
         if not name:
             continue
@@ -228,6 +296,7 @@ def exposure_cap_map(
         position = _player_position(player)
         salary = _player_salary(player)
         team = _player_team(player)
+        starter = key in starter_keys
         cap = exposure_cap_for_player(
             position,
             salary,
@@ -237,6 +306,7 @@ def exposure_cap_map(
             role_flags=flags.get(key, ""),
             explicit=cfg.player_overrides,
             name=name,
+            primary_starter=starter,
         )
         if cap is None:
             continue
@@ -250,6 +320,7 @@ def exposure_cap_map(
             role_flags=flags.get(key, ""),
             explicit=cfg.player_overrides,
             name=name,
+            primary_starter=starter,
         )
     return caps, reasons
 
@@ -267,6 +338,7 @@ def override_caps(config: Mapping[str, Any] | None) -> dict[str, float]:
 # DST is not a skill tier. 0.12 is 17 lineups in a 149-lineup book.
 DEFAULT_DST_POSITION_CAP = 0.12
 DEFAULT_BACKUP_QB_CAP = 0.10
+DEFAULT_UNPROVEN_QB_CAP = 0.03
 DEFAULT_QUESTIONABLE_CAP = 0.12
 DEFAULT_QUESTIONABLE_DNP_CAP = 0.08
 DEFAULT_SEVERE_WEATHER_CAP = 0.12
@@ -313,6 +385,7 @@ def fragility_settings(config: Mapping[str, Any] | None) -> dict[str, Any]:
             DEFAULT_QUESTIONABLE_DNP_CAP,
         ),
         "severe_weather_cap": _float_or(raw.get("severe_weather_cap"), DEFAULT_SEVERE_WEATHER_CAP),
+        "unproven_qb_cap": _float_or(raw.get("unproven_qb_cap"), DEFAULT_UNPROVEN_QB_CAP),
         "unproven_qb_teams": raw.get("unproven_qb_teams") or [],
         "severe_weather_teams": raw.get("severe_weather_teams") or [],
     }
@@ -332,8 +405,10 @@ def fragility_caps_for_players(
     """
 
     settings = fragility_settings(config)
-    unproven = {_team_token(team) for team in unproven_teams if _team_token(team)}
-    weather = {_team_token(team) for team in weather_teams if _team_token(team)}
+    resolved_unproven = list(unproven_teams) if unproven_teams else list(settings["unproven_qb_teams"])
+    resolved_weather = list(weather_teams) if weather_teams else list(settings["severe_weather_teams"])
+    unproven = {_team_token(team) for team in resolved_unproven if _team_token(team)}
+    weather = {_team_token(team) for team in resolved_weather if _team_token(team)}
     caps: dict[str, float] = {}
     for player in players:
         name = _player_name(player)
@@ -345,7 +420,9 @@ def fragility_caps_for_players(
         position = _position_token(_player_position(player))
         team = _team_token(_player_team(player))
         candidates: list[float] = []
-        if position in _SKILL_POSITIONS and team in unproven:
+        if position == "QB" and team in unproven:
+            candidates.append(float(settings["unproven_qb_cap"]))
+        elif position in _SKILL_POSITIONS and team in unproven:
             candidates.append(float(settings["backup_qb_cap"]))
         if position in _SKILL_POSITIONS and team in weather:
             candidates.append(float(settings["severe_weather_cap"]))
@@ -382,6 +459,28 @@ def ownership_share(value: Any) -> float | None:
     return number
 
 
+def ownership_percent_share(value: Any) -> float | None:
+    """Parse a projected-ownership column in percentage points (0-100) as a share.
+
+    Projection CSVs store ``Projected Ownership`` like ``"3.6"`` or ``"0.8"``
+    meaning 3.6% and 0.8%. ``ownership_share`` treats a bare ``0.8`` as an
+    80% share, so the ownership columns need this explicit percent parser.
+    """
+
+    text = str(value if value is not None else "").strip().replace("%", "").replace(",", "")
+    if not text:
+        return None
+    try:
+        number = float(text)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number < 0:
+        return None
+    if number > 100.0:
+        number = 100.0
+    return number / 100.0
+
+
 def player_ownership_share(player: Any) -> float | None:
     """Return one player's projected ownership share. Return ``None`` when it is absent."""
 
@@ -398,7 +497,7 @@ def player_ownership_share(player: Any) -> float | None:
             "jev_proj_own",
         ):
             if key in lowered and lowered[key] not in (None, ""):
-                return ownership_share(lowered[key])
+                return ownership_percent_share(lowered[key])
     for attribute in (
         "projected_ownership",
         "ownership_proj",
@@ -573,6 +672,7 @@ def _cap_reason(
     role_flags: Any,
     explicit: Mapping[str, Any] | float | None,
     name: Any,
+    primary_starter: bool = False,
 ) -> str:
     if _explicit_cap(explicit, name) is not None:
         return REASON_OVERRIDE
@@ -580,8 +680,18 @@ def _cap_reason(
         return REASON_ROLE_CLIFF
     script = bad_game_script_cap(position, team, spreads, cfg)
     tier = tier_cap(position, salary, cfg)
+    if (
+        primary_starter
+        and cfg.value_tier_exempt_starters
+        and tier is not None
+        and tier == cfg.value_cap
+        and _position_token(position) in {"RB", "WR", "TE"}
+    ):
+        tier = None
     if script is not None and (tier is None or script <= tier):
         return REASON_RB_BAD_GAME_SCRIPT
+    if tier is None:
+        return ""
     return tier_reason(position, salary, cfg)
 
 

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import csv
+import sys
 from collections.abc import Iterable, Mapping, Sequence
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -16,10 +18,15 @@ from ._sim_kernel import (
     use_sim_kernel,
 )
 from .lineup_report import format_lineup_report, write_lineup_report
+from .build_gates import FIVE_CORE_SIZE, core_counts, lineup_names, name_key
 from .optimize import (
     DEFAULT_MAX_EXPOSURE,
     DEFAULT_THIN_WR_EXPOSURE,
     TEAM_DART_LOG,
+    _exposure_cap,
+    _exposure_name_key,
+    _exposure_player_names,
+    _lineup_signature,
     enforce_named_min_counts,
     merged_exposure_overrides,
     generate_lineups,
@@ -82,6 +89,128 @@ def build_player_index(normalized_csv: str | Path | Iterable[Mapping[str, Any]])
         if name and name not in index:
             index[name] = row_index
     return index
+
+
+def _names_at_cap(
+    lineups: Sequence[Any],
+    final_count: int,
+    max_exposure: float | None,
+    exposure_overrides: Mapping[str, float] | None,
+) -> list[str]:
+    """Return display names that already fill their book cap."""
+
+    default = _exposure_cap(max_exposure, final_count) if max_exposure is not None else None
+    caps = {
+        _exposure_name_key(name): _exposure_cap(value, final_count)
+        for name, value in (exposure_overrides or {}).items()
+    }
+    counts: dict[str, int] = {}
+    display: dict[str, str] = {}
+    for lineup in lineups:
+        for raw_name in _exposure_player_names(lineup):
+            key = _exposure_name_key(raw_name)
+            if not key:
+                continue
+            counts[key] = counts.get(key, 0) + 1
+            display.setdefault(key, str(raw_name).strip())
+    return [
+        display[key]
+        for key, count in counts.items()
+        if caps.get(key, default) is not None and count >= caps.get(key, default)
+    ]
+
+
+def _without_saturated_cores(
+    book: Sequence[Any],
+    extra: Sequence[Any],
+    core_cap: int | None,
+    *,
+    size: int = FIVE_CORE_SIZE,
+) -> list[Any]:
+    """Drop a candidate that would push a 5-player core over the book cap."""
+
+    if core_cap is None:
+        return list(extra)
+    counts = core_counts(book, size)
+    seen = {_lineup_signature(lineup) for lineup in book}
+    kept: list[Any] = []
+    for lineup in extra:
+        signature = _lineup_signature(lineup)
+        if signature in seen:
+            continue
+        names = tuple(sorted(name_key(name) for name in lineup_names(lineup) if str(name).strip()))
+        combos = list(combinations(names, size)) if len(names) >= size else []
+        if any(counts[combo] >= core_cap for combo in combos):
+            continue
+        kept.append(lineup)
+        seen.add(signature)
+        for combo in combos:
+            counts[combo] += 1
+    return kept
+
+
+def _top_up_short_book(
+    selected: list[Any],
+    csv_path: str | Path,
+    *,
+    site: str,
+    final_count: int,
+    max_exposure: float | None,
+    max_team_exposure: float | None,
+    exposure_overrides: Mapping[str, float] | None,
+    build_kwargs: Mapping[str, Any],
+    core_cap: int | None,
+) -> list[Any]:
+    """Build a few lineups from players who are still under the book cap.
+
+    The main search returns the highest-scoring lineups. That set can stop
+    one or two short of the book. A second search removes every player who
+    is already at the cap and looks for a legal replacement.
+    """
+
+    short = final_count - len(selected)
+    if short <= 0:
+        return selected
+    book = list(selected)
+    for _attempt in range(short):
+        blocked = _names_at_cap(book, final_count, max_exposure, exposure_overrides)
+        print(
+            f"exposure top-up: {len(book)} lineups, need {final_count}; "
+            f"{len(blocked)} players are at the cap",
+            file=sys.stderr,
+        )
+        build = dict(build_kwargs)
+        build.pop("friday_trend_keys", None)
+        build.pop("require_count", None)
+        build["excludes"] = list(build.get("excludes") or []) + blocked
+        try:
+            extra = generate_lineups(
+                csv_path,
+                site=site,
+                count=1,
+                require_count=False,
+                exposure_book_count=final_count,
+                **build,
+            )
+        except ValueError as exc:
+            print(f"exposure top-up: {exc}", file=sys.stderr)
+            break
+        extra = _without_saturated_cores(book, extra, core_cap)
+        if not extra:
+            print("exposure top-up: no legal residual lineup", file=sys.stderr)
+            break
+        merged = select_with_exposure_caps(
+            list(book) + list(extra),
+            final_count,
+            max_exposure=max_exposure,
+            max_team_exposure=max_team_exposure,
+            exposure_overrides=exposure_overrides,
+        )
+        print(f"exposure top-up: book is now {len(merged)}", file=sys.stderr)
+        if len(merged) <= len(book):
+            break
+        book = merged
+    return book
 
 
 def _core_cap_from_gates(gates: Any) -> int | None:
@@ -449,6 +578,19 @@ def optimize_with_sim_rerank(
             final_count=final,
             exposure=TREND_MIN_EXPOSURE,
             max_exposure=exposure,
+            exposure_overrides=exposure_overrides,
+        )
+    if len(selected) < final:
+        selected = _top_up_short_book(
+            selected,
+            csv_path,
+            site=site,
+            final_count=final,
+            max_exposure=exposure,
+            max_team_exposure=team_exposure,
+            exposure_overrides=exposure_overrides,
+            build_kwargs=kwargs,
+            core_cap=_core_cap_from_gates(kwargs.get("gates")),
         )
     if len(selected) != final:
         raise ValueError(f"optimizer wrote {len(selected)} lineups; requested {final}")

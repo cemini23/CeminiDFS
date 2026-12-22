@@ -8,7 +8,21 @@ export PYO3_BUILD_EXTENSION_MODULE=1
 
 cargo build --release --manifest-path "$manifest"
 
-src="$root/rust/sim_kernel/target/release/libsim_kernel_rust.dylib"
+case "$(uname -s)" in
+  Darwin)
+    src="$root/rust/sim_kernel/target/release/libsim_kernel_rust.dylib"
+    ;;
+  *)
+    src="$root/rust/sim_kernel/target/release/libsim_kernel_rust.so"
+    ;;
+esac
 dest="$root/src/ceminidfs/_sim_kernel_rust.so"
 cp -f "$src" "$dest"
+
+# macOS kills a freshly linked cdylib that keeps the stale linker signature.
+# An ad-hoc signature makes the copy loadable again.
+if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
+  codesign --force --sign - "$dest" >/dev/null 2>&1 || true
+fi
+
 printf '%s\n' "$dest"

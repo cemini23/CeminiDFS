@@ -67,6 +67,7 @@ def test_project_to_normalize_preserves_player_ids(tmp_path: Path):
     assert rows[0]["First Name"] == "Patrick"
     assert rows[0]["Last Name"] == "Mahomes"
     assert rows[0]["FPPG"] == "22.5"
+    assert rows[0]["fd_projection"] == "22.5"
     assert rows[0]["Game"] == "KC@BUF"
 
 
