@@ -84,8 +84,8 @@ exposure_tiers:
     questionable_cap: 0.12
     questionable_dnp_cap: 0.08
     severe_weather_cap: 0.12
-    unproven_qb_teams: [JAC, ARI, PIT, MIA]
-    severe_weather_teams: [MIA, GB]
+    unproven_qb_teams: []
+    severe_weather_teams: []
 # A slate team under this share is a review warning. The report does not add a player.
 thin_team_exposure_floor: 0.10
 gates:
@@ -106,17 +106,23 @@ gates:
 # Run `ceminidfs late-swap --prelock` before the 1:00 p.m. ET lock.
 prelock:
   q_exposure_cap: 0.08
-# The three-game short slate cannot use the ten-game caps. A CLI flag turns
-# this block on. The block replaces max_exposure, min_salary, uniques,
-# exposure_tiers, and the core gate.
+# The short daytime slate (Week 16 Sunday Dec 27 is 8 games, 16 teams) cannot
+# use the ten-game flat caps. A CLI flag turns this block on. The new simulation
+# portfolio selector owns lineup construction with max_exposure as a light
+# sanity bound; the legacy salary-tier caps stay off.
 short_slate:
   enabled: true
   max_teams: 6
   max_exposure: 0.65
   min_salary: 57500
   uniques: 2
+  pipeline: portfolio
+  portfolio:
+    candidates: 3000
+    field_size: 2500
+    n_iterations: 10000
   exposure_tiers:
-    enabled: true
+    enabled: false
     stud:
       min_salary: 7000
       cap: 0.65

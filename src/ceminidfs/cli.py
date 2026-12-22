@@ -2357,6 +2357,20 @@ def _apply_short_slate(config: dict[str, Any], args: argparse.Namespace) -> None
             tiers["player_overrides"] = merged
     config["exposure_tiers"] = tiers
     config["gates"] = deepcopy(dict(block.get("gates") or {}))
+    pipeline = str(block.get("pipeline") or "").strip().lower()
+    if pipeline in {"portfolio", "sim_portfolio", "sim-portfolio"}:
+        rerank = deepcopy(dict(config.get("sim_rerank") or {}))
+        rerank["enabled"] = True
+        rerank["mode"] = "portfolio"
+        portfolio_cfg = block.get("portfolio")
+        if isinstance(portfolio_cfg, Mapping):
+            for key in ("candidates", "field_size", "n_iterations", "seed"):
+                if key not in portfolio_cfg:
+                    continue
+                if key == "candidates" and getattr(args, "candidates", None) is not None:
+                    continue
+                rerank[key] = portfolio_cfg[key]
+        config["sim_rerank"] = rerank
 
 
 def _assert_bundle_upload(config: Mapping[str, Any], args: argparse.Namespace) -> None:

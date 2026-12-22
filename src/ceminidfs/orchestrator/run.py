@@ -392,7 +392,17 @@ def _run_optimize(input_path: Path, output_path: Path, count: int, config: Mappi
         trend_names = _friday_trend_force_names(solver_path, config)
         if trend_names:
             build_kwargs["friday_trend_keys"] = trend_names
-        if _sim_rerank_enabled(config):
+        if _portfolio_selection_enabled(config):
+            from ceminidfs.export.sim_portfolio import run_portfolio_from_csv
+
+            run_portfolio_from_csv(
+                solver_path,
+                output_path,
+                count=count,
+                config=config,
+                stacks=list(config.get("stacks") or []),
+            )
+        elif _sim_rerank_enabled(config):
             from ceminidfs.export.sim_rerank import optimize_with_sim_rerank
 
             rerank_cfg = _sim_rerank_config(config)
@@ -751,6 +761,19 @@ def _sim_rerank_enabled(config: Mapping[str, Any]) -> bool:
     if isinstance(rerank_cfg, Mapping):
         return bool(rerank_cfg.get("enabled"))
     return bool(rerank_cfg)
+
+
+def _portfolio_selection_enabled(config: Mapping[str, Any]) -> bool:
+    """Return True when the simulation portfolio selector owns lineup choice."""
+
+    rerank_cfg = _sim_rerank_config(config)
+    mode = str(rerank_cfg.get("mode", "") or "").strip().lower()
+    if mode == "portfolio":
+        return True
+    nested = rerank_cfg.get("portfolio_selection")
+    if isinstance(nested, Mapping):
+        return bool(nested.get("enabled"))
+    return bool(nested)
 
 
 def _sim_rerank_config(config: Mapping[str, Any]) -> Mapping[str, Any]:

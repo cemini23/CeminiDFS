@@ -136,8 +136,8 @@ exposure_tiers:
     questionable_cap: 0.12
     questionable_dnp_cap: 0.08
     severe_weather_cap: 0.12
-    unproven_qb_teams: [JAC, ARI, PIT, MIA]
-    severe_weather_teams: [MIA, GB]
+    unproven_qb_teams: []
+    severe_weather_teams: []
 # A slate team under this share is a review warning. The report does not add a player.
 thin_team_exposure_floor: 0.10
 # Thin-role and non-starter WR exposure. Questionable players stay in the pool.

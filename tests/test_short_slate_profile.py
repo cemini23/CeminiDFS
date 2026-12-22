@@ -47,14 +47,87 @@ def test_short_slate_merge_replaces_the_ten_game_caps() -> None:
     assert config["max_exposure"] == pytest.approx(0.65)
     assert config["min_salary"] == 57500
     assert config["uniques"] == 2
-    tiers = exposure_tier_config(config)
-    assert tiers is not None
-    assert tiers.stud_cap == pytest.approx(0.65)
-    assert tiers.mid_cap == pytest.approx(0.35)
-    assert tiers.value_cap == pytest.approx(0.20)
+    # Legacy flat salary tiers are off. The simulation portfolio selector owns
+    # lineup construction with max_exposure as a light sanity bound.
+    assert exposure_tier_config(config) is None
+    assert config["sim_rerank"]["enabled"] is True
+    assert config["sim_rerank"]["mode"] == "portfolio"
+    assert config["sim_rerank"]["candidates"] >= 2500
+    assert config["sim_rerank"]["field_size"] >= 2500
+    assert config["sim_rerank"]["n_iterations"] >= 10000
     assert config["gates"]["core"]["enabled"] is False
     assert config["gates"]["low_ceiling"]["enabled"] is True
     assert config["gates"]["exposure_hatch"]["enabled"] is False
+
+
+def test_eight_game_short_slate_routes_through_new_pipeline_and_clean_defaults() -> None:
+    from ceminidfs.export.exposure_tiers import fragility_settings
+    from ceminidfs.orchestrator.run import _portfolio_selection_enabled
+
+    short = load_config(profile="gpp")
+    _apply_short_slate(short, Namespace(short_slate=True))
+
+    assert short["vegas_anchor"]["enabled"] is True
+    assert short["ownership"]["enabled"] is True
+    assert short["ownership"]["calibration_path"]
+    assert _portfolio_selection_enabled(short) is True
+    assert exposure_tier_config(short) is None
+
+    for config in (load_config(), load_config(profile="gpp"), short):
+        fragility = fragility_settings(config)
+        assert fragility["unproven_qb_teams"] == []
+        assert fragility["severe_weather_teams"] == []
+
+
+def test_eight_game_slate_keeps_primary_starter_exemption_and_stack_filter() -> None:
+    from ceminidfs.config import load_config as load_profile
+    from ceminidfs.export.exposure_tiers import exposure_cap_map
+    from ceminidfs.export.stack_quality import (
+        derive_primary_pass_catchers,
+        lineup_stack_violation,
+    )
+
+    teams = [f"T{i:02d}" for i in range(16)]
+    players = []
+    for team in teams:
+        players.extend(
+            [
+                {"name": f"{team} QB", "team": team, "position": "QB", "salary": "7000", "Projected Ownership": "8.0"},
+                {"name": f"{team} WR1", "team": team, "position": "WR", "salary": "5200", "Projected Ownership": "9.0"},
+                {"name": f"{team} WR2", "team": team, "position": "WR", "salary": "5100", "Projected Ownership": "7.0"},
+                {"name": f"{team} WR3", "team": team, "position": "WR", "salary": "4000", "Projected Ownership": "1.0"},
+                {"name": f"{team} TE1", "team": team, "position": "TE", "salary": "5000", "Projected Ownership": "8.0"},
+                {"name": f"{team} TE2", "team": team, "position": "TE", "salary": "4000", "Projected Ownership": "0.4"},
+                {"name": f"{team} RB1", "team": team, "position": "RB", "salary": "5400", "Projected Ownership": "10.0"},
+                {"name": f"{team} RB2", "team": team, "position": "RB", "salary": "4000", "Projected Ownership": "1.0"},
+                {"name": f"{team} DEF", "team": team, "position": "DST", "salary": "4000", "Projected Ownership": "2.0"},
+            ]
+        )
+    # Use the short-slate tier block with tiers enabled to check the exemption.
+    tiers = dict(load_profile(profile="gpp")["short_slate"]["exposure_tiers"])
+    tiers["enabled"] = True
+    caps, _reasons = exposure_cap_map(players, config={"exposure_tiers": tiers})
+    for team in teams:
+        assert f"{team.lower()} rb1" not in caps
+        assert f"{team.lower()} wr1" not in caps
+        assert f"{team.lower()} te1" not in caps
+        assert caps[f"{team.lower()} wr2"] == pytest.approx(0.20)
+        assert caps[f"{team.lower()} rb2"] == pytest.approx(0.20)
+
+    allowed, banned, _details = derive_primary_pass_catchers(players)
+    assert {"t00 wr1", "t00 wr2", "t00 te1", "t00 rb1"} <= allowed["T00"]
+    assert "t00 te2" in banned
+    assert "t00 wr3" not in allowed["T00"]
+    good = [
+        {"name": "T00 QB", "team": "T00", "pos": "QB"},
+        {"name": "T00 WR1", "team": "T00", "pos": "WR"},
+    ]
+    bad = [
+        {"name": "T00 QB", "team": "T00", "pos": "QB"},
+        {"name": "T00 TE2", "team": "T00", "pos": "TE"},
+    ]
+    assert lineup_stack_violation(good, allowed, required=1) is None
+    assert lineup_stack_violation(bad, allowed, required=1) is not None
 
 
 def test_plain_gpp_profile_is_unchanged() -> None:
@@ -152,7 +225,9 @@ def test_short_slate_cli_applies_config_and_validates(
     assert seen["min_salary"] == 57500
     assert seen["uniques"] == 2
     assert seen["gates"]["core"]["enabled"] is False
-    assert seen["exposure_tiers"]["stud"]["cap"] == pytest.approx(0.65)
+    assert seen["exposure_tiers"]["enabled"] is False
+    assert seen["sim_rerank"]["mode"] == "portfolio"
+    assert seen["sim_rerank"]["candidates"] >= 2500
 
 
 def test_short_slate_cli_refuses_a_bad_upload_book(

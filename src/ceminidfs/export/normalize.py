@@ -24,6 +24,18 @@ PASS_THROUGH_FIELDS = [
     "p85",
     "role_flags",
     "fd_projection",
+    "proj_final",
+    "proj_diy",
+    "proj_vegas",
+    "has_prop_line",
+    "anchor_source",
+    "vegas_pass_yds",
+    "vegas_pass_tds",
+    "vegas_pass_int",
+    "vegas_rush_yds",
+    "vegas_rec_yds",
+    "vegas_receptions",
+    "vegas_anytime_td",
 ]
 
 NAME_KEYS = ("name", "player", "player name", "nickname", "full name", "player_key")
